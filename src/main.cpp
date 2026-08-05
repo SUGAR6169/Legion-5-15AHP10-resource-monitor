@@ -426,17 +426,14 @@ ID2D1SolidColorBrush* g_pProgressFgBrush = NULL;
 ID2D1SolidColorBrush* g_pUploadBrush = NULL;
 ID2D1SolidColorBrush* g_pDownloadBrush = NULL;
 
-ID2D1SolidColorBrush* g_pTempGreenBrush = NULL;
-ID2D1SolidColorBrush* g_pTempYellowBrush = NULL;
 ID2D1SolidColorBrush* g_pTempRedBrush = NULL;
 ID2D1SolidColorBrush* g_pHandleBrush = NULL;
 ID2D1SolidColorBrush* g_pHoverBgBrush = NULL;
 ID2D1SolidColorBrush* g_pFaintGrayBrush = NULL;
 
-ID2D1SolidColorBrush* GetTempSeverityBrush(unsigned int tempC) {
-    if (tempC < 60) return g_pTempGreenBrush;
-    if (tempC < 80) return g_pTempYellowBrush;
-    return g_pTempRedBrush;
+ID2D1SolidColorBrush* GetTempSeverityBrush(unsigned int tempC, ID2D1SolidColorBrush* defaultBrush) {
+    if (tempC >= 80) return g_pTempRedBrush;
+    return defaultBrush;
 }
 
 const size_t kHistoryLen = 40;
@@ -868,10 +865,6 @@ HRESULT CreateDeviceResources() {
         if (SUCCEEDED(hr))
             hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.4f, 0.4f, 1.0f), &g_pUploadBrush);
         if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.3f, 0.8f, 0.3f, 1.0f), &g_pTempGreenBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.9f, 0.7f, 0.2f, 1.0f), &g_pTempYellowBrush);
-        if (SUCCEEDED(hr))
             hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.9f, 0.3f, 0.3f, 1.0f), &g_pTempRedBrush);
         if (SUCCEEDED(hr))
             hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.8f, 0.8f, 0.8f, 1.0f), &g_pHandleBrush);
@@ -968,8 +961,6 @@ void DiscardDeviceResources() {
     SafeRelease(&g_pProgressFgBrush);
     SafeRelease(&g_pDownloadBrush);
     SafeRelease(&g_pUploadBrush);
-    SafeRelease(&g_pTempGreenBrush);
-    SafeRelease(&g_pTempYellowBrush);
     SafeRelease(&g_pTempRedBrush);
     SafeRelease(&g_pHandleBrush);
     SafeRelease(&g_pHoverBgBrush);
@@ -1197,7 +1188,7 @@ void OnPaint() {
         swprintf_s(cpuFanBuf, 32, (g_cpuFan > 100 || g_cpuFan == 0) ? L"%u RPM" : L"%u%% Fan", g_cpuFan);
         wchar_t* cpuFanStr = cpuFanBuf;
 
-        DrawBlock(y, L"CPU", g_cpuName.c_str(), cpuTempStr, g_cpuUsage, cpuFanStr, g_cpuHistory, g_pSparkCpuBrush, g_pSparkCpuStroke, g_pCpuLogo, GetTempSeverityBrush(g_cpuTemp));
+        DrawBlock(y, L"CPU", g_cpuName.c_str(), cpuTempStr, g_cpuUsage, cpuFanStr, g_cpuHistory, g_pSparkCpuBrush, g_pSparkCpuStroke, g_pCpuLogo, GetTempSeverityBrush(g_cpuTemp, g_pSparkCpuStroke));
         y += (g_isCompactMode && !g_isAnimating) ? 35.0f : 115.0f;
 
         // GPU Block
@@ -1218,7 +1209,7 @@ void OnPaint() {
             swprintf_s(fanBuf, 32, (g_pSelectedGpu->fan > 100 || g_pSelectedGpu->fan == 0) ? L"%u RPM" : L"%u%% Fan", g_pSelectedGpu->fan);
             fanStr = fanBuf;
             
-            DrawBlock(y, L"GPU", g_pSelectedGpu->name.c_str(), tempStr, g_pSelectedGpu->usage, fanStr, g_pSelectedGpu->history, g_pSparkGpuBrush, g_pSparkGpuStroke, g_pGpuLogo, GetTempSeverityBrush(g_pSelectedGpu->temp));
+            DrawBlock(y, L"GPU", g_pSelectedGpu->name.c_str(), tempStr, g_pSelectedGpu->usage, fanStr, g_pSelectedGpu->history, g_pSparkGpuBrush, g_pSparkGpuStroke, g_pGpuLogo, GetTempSeverityBrush(g_pSelectedGpu->temp, g_pSparkGpuStroke));
         }
         
         if (g_isCompactMode && !g_isAnimating) {
