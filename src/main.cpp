@@ -170,7 +170,7 @@ void InitLenovoFanMethodWMI() {
 
     VARIANT vPath;
     VariantInit(&vPath);
-    if (SUCCEEDED(pInstance->Get(L"__PATH", 0, &vPath, nullptr, nullptr)) && vPath.vt == VT_BSTR && vPath.bstrVal) {
+    if (SUCCEEDED(pInstance->Get(L"__RELPATH", 0, &vPath, nullptr, nullptr)) && vPath.vt == VT_BSTR && vPath.bstrVal) {
         g_lenovoFanMethodPath = vPath.bstrVal;
     }
     VariantClear(&vPath);
@@ -186,8 +186,8 @@ unsigned long GetLenovoFeatureValue(uint32_t id) {
 
     VARIANT vIDs;
     VariantInit(&vIDs);
-    vIDs.vt = VT_UI4;
-    vIDs.ulVal = id;
+    vIDs.vt = VT_I4;
+    vIDs.lVal = (long)id;
     pInParams->Put(L"IDs", 0, &vIDs, 0);
     VariantClear(&vIDs);
 
@@ -1093,8 +1093,8 @@ void DrawBlock(float yOffset, const wchar_t* title, const wchar_t* titleVal, con
     g_pRenderTarget->DrawText(utilStr, (UINT32)wcslen(utilStr), g_pFormatSub, &utilValRect, g_pTextWhiteBrush);
 
     if (rpm) {
-        D2D1_RECT_F rpmValRect = D2D1::RectF(MARGIN_X + innerW - 60.0f, subY, MARGIN_X + innerW, subY + 20.0f);
-        g_pRenderTarget->DrawText(rpm, (UINT32)wcslen(rpm), g_pFormatSub, &rpmValRect, g_pTextWhiteBrush);
+        D2D1_RECT_F rpmValRect = D2D1::RectF(MARGIN_X + innerW - 100.0f, subY, MARGIN_X + innerW, subY + 20.0f);
+        g_pRenderTarget->DrawText(rpm, (UINT32)wcslen(rpm), g_pFormatSubRight ? g_pFormatSubRight : g_pFormatSub, &rpmValRect, g_pTextWhiteBrush);
     }
 
     // Sparkline
