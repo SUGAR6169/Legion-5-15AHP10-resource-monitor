@@ -82,10 +82,30 @@ typedef struct ADLODNFanControl {
     int iMinFanLimit;
 } ADLODNFanControl;
 
+typedef struct AdapterInfo {
+    int iSize;
+    int iAdapterIndex;
+    char strUDID[256];
+    int iBusNumber;
+    int iDeviceNumber;
+    int iFunctionNumber;
+    int iVendorID;
+    char strAdapterName[256];
+    char strDisplayName[256];
+    int iPresent;
+    int iExist;
+    char strDriverPath[256];
+    char strDriverPathExt[256];
+    char strPNPString[256];
+    int iOSDisplayIndex;
+} AdapterInfo, *LPAdapterInfo;
+
 typedef int (*ADL2_MAIN_CONTROL_CREATE)(ADL_MAIN_MALLOC_CALLBACK, int, ADL_CONTEXT_HANDLE*);
 typedef int (*ADL2_MAIN_CONTROL_DESTROY)(ADL_CONTEXT_HANDLE);
 typedef int (*ADL2_OVERDRIVEN_TEMPERATURE_GET)(ADL_CONTEXT_HANDLE, int, int, int*);
 typedef int (*ADL2_OVERDRIVEN_FANCONTROL_GET)(ADL_CONTEXT_HANDLE, int, ADLODNFanControl*);
+typedef int (*ADL2_ADAPTER_ADAPTERINFO_GET)(ADL_CONTEXT_HANDLE, LPAdapterInfo, int);
+typedef int (*ADL2_OVERDRIVE6_TEMPERATURE_GET)(ADL_CONTEXT_HANDLE, int, int*);
 
 ADL2_MAIN_CONTROL_DESTROY g_pADL2_Main_Control_Destroy = NULL;
 
@@ -93,6 +113,9 @@ HMODULE g_hAdl = NULL;
 ADL_CONTEXT_HANDLE g_adlContext = NULL;
 ADL2_OVERDRIVEN_TEMPERATURE_GET pADL2_OverdriveN_Temperature_Get = NULL;
 ADL2_OVERDRIVEN_FANCONTROL_GET pADL2_OverdriveN_FanControl_Get = NULL;
+ADL2_ADAPTER_ADAPTERINFO_GET pADL2_Adapter_AdapterInfo_Get = NULL;
+ADL2_OVERDRIVE6_TEMPERATURE_GET pADL2_Overdrive6_Temperature_Get = NULL;
+int g_amdAdapterIndex = -1;
 
 void* __stdcall ADL_Main_Memory_Alloc(int iSize) { return malloc(iSize); }
 
@@ -287,7 +310,21 @@ void InitADL() {
         g_pADL2_Main_Control_Destroy = (ADL2_MAIN_CONTROL_DESTROY)GetProcAddress(g_hAdl, "ADL2_Main_Control_Destroy");
         
         pADL2_OverdriveN_Temperature_Get = (ADL2_OVERDRIVEN_TEMPERATURE_GET)GetProcAddress(g_hAdl, "ADL2_OverdriveN_Temperature_Get");
+        pADL2_Overdrive6_Temperature_Get = (ADL2_OVERDRIVE6_TEMPERATURE_GET)GetProcAddress(g_hAdl, "ADL2_Overdrive6_Temperature_Get");
         pADL2_OverdriveN_FanControl_Get = (ADL2_OVERDRIVEN_FANCONTROL_GET)GetProcAddress(g_hAdl, "ADL2_OverdriveN_FanControl_Get");
+        pADL2_Adapter_AdapterInfo_Get = (ADL2_ADAPTER_ADAPTERINFO_GET)GetProcAddress(g_hAdl, "ADL2_Adapter_AdapterInfo_Get");
+
+        if (g_adlContext && pADL2_Adapter_AdapterInfo_Get) {
+            AdapterInfo info[16] = {0};
+            if (pADL2_Adapter_AdapterInfo_Get(g_adlContext, info, sizeof(info)) == 0) {
+                for (int i = 0; i < 16; i++) {
+                    if (info[i].iExist && info[i].iVendorID == 0x1002) {
+                        g_amdAdapterIndex = info[i].iAdapterIndex;
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -741,16 +778,19 @@ void CalculateResourceUsage() {
             }
         }
         
-        if (g_pSelectedGpu->temp == 0 && pADL2_OverdriveN_Temperature_Get && g_adlContext) {
+        int targetAdapter = g_pSelectedGpu->isDedicated ? 0 : (g_amdAdapterIndex >= 0 ? g_amdAdapterIndex : 0);
+        if ((g_pSelectedGpu->temp == 0 || !g_pSelectedGpu->isDedicated) && g_adlContext) {
             int temp = 0;
-            if (pADL2_OverdriveN_Temperature_Get(g_adlContext, 0, 1, &temp) == 0 && temp > 0) {
+            if (pADL2_OverdriveN_Temperature_Get && pADL2_OverdriveN_Temperature_Get(g_adlContext, targetAdapter, 1, &temp) == 0 && temp > 0) {
+                g_pSelectedGpu->temp = temp / 1000;
+            } else if (pADL2_Overdrive6_Temperature_Get && pADL2_Overdrive6_Temperature_Get(g_adlContext, targetAdapter, &temp) == 0 && temp > 0) {
                 g_pSelectedGpu->temp = temp / 1000;
             } else if (g_pSelectedGpu->isDedicated) {
                 g_pSelectedGpu->temp = 0;
             }
             if (pADL2_OverdriveN_FanControl_Get) {
                 ADLODNFanControl f = {0};
-                if (pADL2_OverdriveN_FanControl_Get(g_adlContext, 0, &f) == 0) {
+                if (pADL2_OverdriveN_FanControl_Get(g_adlContext, targetAdapter, &f) == 0) {
                     g_pSelectedGpu->fan = f.iCurrentFanSpeed;
                 } else if (g_pSelectedGpu->isDedicated) {
                     g_pSelectedGpu->fan = 0;
@@ -809,7 +849,7 @@ void CalculateResourceUsage() {
             
             if (gpuTemp > 0 && gpuTemp < 120) {
                 g_pSelectedGpu->temp = gpuTemp;
-            } else if (!g_pSelectedGpu->isDedicated && g_cpuTemp > 0) {
+            } else if (!g_pSelectedGpu->isDedicated && g_pSelectedGpu->temp == 0 && g_cpuTemp > 0) {
                 g_pSelectedGpu->temp = g_cpuTemp;
             }
 
