@@ -17,7 +17,7 @@ A lightweight native Win32 desktop resource monitor specifically built for the *
 
 - **Move**: Drag the widget from anywhere except its buttons.
 - **Change layout**: Click the layout button. It shows the shape of the next layout.
-- **Exit**: Click the `✕` next to the layout button.
+- **Exit**: Click the `✕` in the corner. To cancel, move off it before letting go.
 - **More detail**: Hover over the network speeds for the Wi-Fi name, or over the battery for its charging state.
 
 ## Directory Structure

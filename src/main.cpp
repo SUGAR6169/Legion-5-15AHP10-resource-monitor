@@ -8,7 +8,6 @@
 #include "sensors.h"
 #include <windowsx.h>
 #include <objidl.h>
-#include <dwmapi.h>
 #include <dwrite.h>
 #include <gdiplus.h>
 #include <algorithm>
@@ -29,14 +28,15 @@ enum Mode { Expanded, Compact, Slim, ModeCount };
 struct Size { float width, height; };
 struct Rect { float left, top, right, bottom; };
 
-static const Size kModeSize[ModeCount] = {{320.0f, 234.0f}, {320.0f, 104.0f}, {688.0f, 40.0f}};
+static const Size kModeSize[ModeCount] = {{320.0f, 234.0f}, {320.0f, 104.0f}, {696.0f, 40.0f}};
 static const wchar_t* const kModeName[ModeCount] = {L"expanded", L"compact", L"slim"};
 
 static const float kPad = 16.0f;
 static const float kSlimPad = 12.0f;
 static const float kButton = 22.0f;
 static const float kButtonMargin = 9.0f; // from the widget's edge to the outer button
-static const float kButtonsWidth = kButtonMargin + 2 * kButton;
+static const float kButtonGap = 8.0f; // keeps a click on the layout button from hitting close
+static const float kButtonsWidth = kButtonMargin + 2 * kButton + kButtonGap;
 static const float kStripCentre = 20.0f; // from the widget's edge to the middle of the button row
 static const float kStripHeight = 38.0f;
 static const int kHotTemp = 80;
@@ -47,12 +47,13 @@ static const wchar_t kClassName[] = L"ResourceMonitorWidget";
 static const wchar_t kSettingsKey[] = L"Software\\ResourceMonitorWidget";
 
 typedef DWORD Colour; // 0xRRGGBB
-static const BYTE kOpacity = 217; // of the whole widget, 85%
+static const BYTE kOpacity = 217; // of the background, 85%. Text, icons and lines are solid.
+static const float kCornerRadius = 8.0f;
 static const Colour kSurface = 0x15171B;
 static const Colour kText = 0xF4F6F9;
 static const Colour kLabel = 0xD5DAE2;
-static const Colour kMuted = 0x9AA1AD;
-static const Colour kFaint = 0x6B7280;
+static const Colour kMuted = 0xB4BAC4;
+static const Colour kFaint = 0x8B93A1;
 static const Colour kLine = 0x2C3038;
 static const Colour kAccent = 0x4C9BE8;
 static const Colour kHot = 0xFF8A65;
@@ -69,6 +70,7 @@ static float g_dpiScale = 1.0f;
 static Mode g_mode = Expanded;
 static Hover g_hover = HoverNone;
 static bool g_exiting = false;
+static bool g_closePressed = false; // the mouse went down on the close button and is still down
 static Snapshot g_data;
 static std::wstring g_drawnKey; // what is on screen now, to skip needless redraws
 
@@ -301,7 +303,7 @@ static float StripY() { return g_stripBottom ? kModeSize[g_mode].height - kStrip
 
 // The close button is on the outside, the layout button next to it.
 static Rect ButtonRect(int fromEdge) {
-    float offset = kButtonMargin + fromEdge * kButton;
+    float offset = kButtonMargin + fromEdge * (kButton + kButtonGap);
     float left = g_buttonsLeft ? offset : kModeSize[g_mode].width - offset - kButton;
     return {left, StripY() - kButton / 2, left + kButton, StripY() + kButton / 2};
 }
@@ -508,17 +510,20 @@ static void DrawSlim() {
 // Makes the canvas match the window size.
 static bool PrepareCanvas(HDC hdc, int width, int height) {
     SIZE size = {};
-    if (g_canvas && SUCCEEDED(g_canvas->GetSize(&size)) && size.cx == width && size.cy == height) return true;
-    delete g_shapes;
+    if (g_shapes && SUCCEEDED(g_canvas->GetSize(&size)) && size.cx == width && size.cy == height) return true;
+    delete g_shapes; // it holds on to the old bitmap
     g_shapes = NULL;
-    SafeRelease(&g_canvas);
 
-    IDWriteGdiInterop* interop = NULL;
-    if (FAILED(g_pDWriteFactory->GetGdiInterop(&interop))) return false;
-    interop->CreateBitmapRenderTarget(hdc, width, height, &g_canvas);
-    interop->Release();
-    if (!g_canvas) return false;
-    g_canvas->SetPixelsPerDip(1.0f); // text is laid out in real pixels
+    if (g_canvas) {
+        if (FAILED(g_canvas->Resize(width, height))) return false;
+    } else {
+        IDWriteGdiInterop* interop = NULL;
+        if (FAILED(g_pDWriteFactory->GetGdiInterop(&interop))) return false;
+        interop->CreateBitmapRenderTarget(hdc, width, height, &g_canvas);
+        interop->Release();
+        if (!g_canvas) return false;
+        g_canvas->SetPixelsPerDip(1.0f); // text is laid out in real pixels
+    }
 
     g_shapes = new Gdiplus::Graphics(g_canvas->GetMemoryDC());
     g_shapes->SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -528,12 +533,50 @@ static bool PrepareCanvas(HDC hdc, int width, int height) {
     return true;
 }
 
-static void OnPaint(HWND hwnd) {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(hwnd, &ps);
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    if (rc.right > 0 && rc.bottom > 0 && PrepareCanvas(hdc, rc.right, rc.bottom)) {
+// Turns the finished drawing into see-through pixels with premultiplied alpha, as
+// UpdateLayeredWindow expects. The further a pixel is from the background colour, the more solid
+// it becomes, so only the background shows what is behind it.
+static bool MakeBackgroundSeeThrough() {
+    GdiFlush();
+    BITMAP bitmap = {};
+    if (!GetObject(GetCurrentObject(g_canvas->GetMemoryDC(), OBJ_BITMAP), sizeof(bitmap), &bitmap) || !bitmap.bmBits || bitmap.bmBitsPixel != 32) return false;
+    const int width = bitmap.bmWidth, height = bitmap.bmHeight;
+    const int surface[3] = {kSurface & 255, kSurface >> 8 & 255, kSurface >> 16 & 255}; // blue, green, red
+    const float radius = kCornerRadius * g_dpiScale;
+    DWORD background = (DWORD)kOpacity << 24; // most pixels are plain background, so work this out once
+    for (int i = 0; i < 3; ++i) background |= (DWORD)(surface[i] - surface[i] * (255 - kOpacity) / 255) << (8 * i);
+
+    for (int y = 0; y < height; ++y) {
+        BYTE* pixel = (BYTE*)bitmap.bmBits + y * bitmap.bmWidthBytes;
+        float cornerY = std::max(radius - (y + 0.5f), (y + 0.5f) - (height - radius));
+        for (int x = 0; x < width; ++x, pixel += 4) {
+            if (cornerY <= 0.0f && (*(DWORD*)pixel & 0xFFFFFF) == kSurface) {
+                *(DWORD*)pixel = background;
+                continue;
+            }
+            int difference = 0;
+            for (int i = 0; i < 3; ++i) difference = std::max(difference, std::abs(pixel[i] - surface[i]));
+            int alpha = kOpacity + (255 - kOpacity) * std::min(difference, 100) / 100;
+            for (int i = 0; i < 3; ++i) pixel[i] = (BYTE)std::max(0, pixel[i] - surface[i] * (255 - alpha) / 255);
+            pixel[3] = (BYTE)alpha;
+
+            if (cornerY <= 0.0f) continue;
+            float cornerX = std::max(radius - (x + 0.5f), (x + 0.5f) - (width - radius));
+            if (cornerX <= 0.0f) continue;
+            float inside = std::min(1.0f, std::max(0.0f, radius - std::sqrt(cornerX * cornerX + cornerY * cornerY) + 0.5f));
+            for (int i = 0; i < 4; ++i) pixel[i] = (BYTE)(pixel[i] * inside + 0.5f);
+        }
+    }
+    return true;
+}
+
+// Draws the widget at this place and size on the screen, in one step.
+static void Paint(const RECT& r) {
+    POINT position = {r.left, r.top}, origin = {0, 0};
+    SIZE size = {r.right - r.left, r.bottom - r.top};
+    if (!g_hwnd || size.cx <= 0 || size.cy <= 0) return;
+    HDC screen = GetDC(NULL);
+    if (PrepareCanvas(screen, size.cx, size.cy)) {
         g_shapes->Clear(Ink(kSurface));
         switch (g_mode) {
             case Expanded: DrawExpanded(); break;
@@ -542,9 +585,15 @@ static void OnPaint(HWND hwnd) {
         }
         Strip();
         g_shapes->Flush(Gdiplus::FlushIntentionSync);
-        BitBlt(hdc, 0, 0, rc.right, rc.bottom, g_canvas->GetMemoryDC(), 0, 0, SRCCOPY);
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        if (MakeBackgroundSeeThrough()) UpdateLayeredWindow(g_hwnd, screen, &position, &size, g_canvas->GetMemoryDC(), &origin, 0, &blend, ULW_ALPHA);
     }
-    EndPaint(hwnd, &ps);
+    ReleaseDC(NULL, screen);
+}
+
+static void Paint() {
+    RECT r;
+    if (GetWindowRect(g_hwnd, &r)) Paint(r);
 }
 
 // Everything the current layout shows, as text. If it has not changed there is nothing to redraw.
@@ -631,18 +680,13 @@ static RECT StartingRect() {
     return r;
 }
 
-static void MoveTo(const RECT& r) {
-    SetWindowPos(g_hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-    RedrawWindow(g_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
-}
-
 // After a drag or a screen change: stay on screen, and pick the corner to grow from.
 static void Settle() {
     RECT r;
     GetWindowRect(g_hwnd, &r);
     r = KeepOnScreen(r);
     ChooseCorner(r);
-    MoveTo(r);
+    Paint(r);
     SaveSettings(r);
 }
 
@@ -657,7 +701,7 @@ static void SwitchMode() {
     if (g_stripBottom) r.top = r.bottom - size.cy;
     else r.bottom = r.top + size.cy;
     r = KeepOnScreen(r);
-    MoveTo(r);
+    Paint(r);
     SaveSettings(r);
 }
 
@@ -678,7 +722,7 @@ static Hover HitTest(LPARAM lParam) {
 static void SetHover(Hover hover) {
     if (hover == g_hover) return;
     g_hover = hover;
-    InvalidateRect(g_hwnd, NULL, FALSE);
+    Paint();
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -700,9 +744,9 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: // so quick repeated clicks on the button all count
             switch (HitTest(lParam)) {
-                case HoverClose:
-                    g_exiting = true;
-                    DestroyWindow(hwnd);
+                case HoverClose: // closes on release, if the mouse is still on the button
+                    SetCapture(hwnd); // may send WM_CAPTURECHANGED, so this comes first
+                    g_closePressed = true;
                     break;
                 case HoverMode:
                     SwitchMode();
@@ -711,6 +755,22 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
                     ReleaseCapture();
                     SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             }
+            return 0;
+
+        case WM_LBUTTONUP:
+            if (g_closePressed) {
+                bool onButton = HitTest(lParam) == HoverClose;
+                g_closePressed = false;
+                ReleaseCapture();
+                if (onButton) {
+                    g_exiting = true;
+                    DestroyWindow(hwnd);
+                }
+            }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            g_closePressed = false;
             return 0;
 
         case WM_EXITSIZEMOVE:
@@ -723,7 +783,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
             std::wstring key = DisplayKey();
             if (key != g_drawnKey) {
                 g_drawnKey.swap(key);
-                InvalidateRect(hwnd, NULL, FALSE);
+                Paint();
             }
             return 0;
         }
@@ -736,13 +796,6 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
                 ReconnectSensors();
             }
             return TRUE;
-
-        case WM_PAINT:
-            OnPaint(hwnd);
-            return 0;
-
-        case WM_ERASEBKGND:
-            return 1;
 
         case WM_NCCALCSIZE:
             if (wParam == TRUE) return 0;
@@ -784,17 +837,9 @@ static bool CreateWidgetWindow(HINSTANCE hInstance) {
                             r.left, r.top, r.right - r.left, r.bottom - r.top, GetDesktopWindowHandle(), NULL, hInstance, NULL);
     if (!g_hwnd) return false;
 
-    SetLayeredWindowAttributes(g_hwnd, 0, kOpacity, LWA_ALPHA);
-    int corners = 2; // DWMWCP_ROUND
-    DwmSetWindowAttribute(g_hwnd, 33, &corners, sizeof(corners)); // DWMWA_WINDOW_CORNER_PREFERENCE
-    int dark = 1;
-    DwmSetWindowAttribute(g_hwnd, 20, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
-    int borderColor = 0xFFFFFFFE; // DWMWA_COLOR_NONE
-    DwmSetWindowAttribute(g_hwnd, 34, &borderColor, sizeof(borderColor)); // DWMWA_BORDER_COLOR
-
     RegisterPowerSettingNotification(g_hwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     g_drawnKey.clear();
-    SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    Paint(r);
     ShowWindow(g_hwnd, SW_SHOWNA);
     return true;
 }
