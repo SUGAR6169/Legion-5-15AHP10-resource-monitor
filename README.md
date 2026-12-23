@@ -32,7 +32,6 @@ A lightweight native Win32 desktop resource monitor specifically built for the *
 │   ├── sensors.h        the only link between the two
 │   ├── widget.manifest
 │   └── widget.rc
-├── assets/              icons from the previous design, no longer used
 ├── compile.bat
 ├── Install_AutoStart.bat
 └── widget.exe
@@ -61,7 +60,7 @@ The script compiles the two source files with GCC. The running widget is only re
 To launch the monitor automatically on Windows startup with Administrator privileges:
 
 1. Right-click `Install_AutoStart.bat` and choose **Run as Administrator**.
-2. This creates a Task Scheduler task set to launch `widget.exe` on user login with highest privileges (`-RunLevel Highest`) that also runs on battery and has no time limit.
+2. This creates a Task Scheduler task named "Resource Monitor AutoStart", set to launch `widget.exe` on user login with highest privileges (`-RunLevel Highest`) that also runs on battery and has no time limit. It also removes the task from older versions, "Windows Widget AutoStart".
 
 ## Credits
 

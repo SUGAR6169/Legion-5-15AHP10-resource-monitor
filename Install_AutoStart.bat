@@ -1,11 +1,11 @@
 @echo off
-echo Installing Windows Widget AutoStart...
+echo Installing Resource Monitor AutoStart...
 set "WIDGET=%~dp0widget.exe"
-powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $action = New-ScheduledTaskAction -Execute $env:WIDGET; $trigger = New-ScheduledTaskTrigger -AtLogOn; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); $task = New-ScheduledTask -Action $action -Principal $principal -Trigger $trigger -Settings $settings; Register-ScheduledTask -TaskName 'Windows Widget AutoStart' -InputObject $task -Force"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $action = New-ScheduledTaskAction -Execute $env:WIDGET; $trigger = New-ScheduledTaskTrigger -AtLogOn; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); $task = New-ScheduledTask -Action $action -Principal $principal -Trigger $trigger -Settings $settings; Register-ScheduledTask -TaskName 'Resource Monitor AutoStart' -InputObject $task -Force; Unregister-ScheduledTask -TaskName 'Windows Widget AutoStart' -Confirm:$false -ErrorAction SilentlyContinue"
 echo.
 if errorlevel 1 (
     echo Could not set up AutoStart. Right-click this file and choose "Run as administrator".
 ) else (
-    echo Successfully configured Windows Widget to silently start on boot with Administrator privileges!
+    echo Successfully configured Resource Monitor to silently start on boot with Administrator privileges!
 )
 pause
