@@ -276,6 +276,38 @@ static void EnumerateGPUs() {
     pFactory->Release();
 }
 
+// The integrated GPU's own temperature, as Windows reports it to Task Manager. The Windows SDK
+// has these in d3dkmthk.h, which MinGW does not include. The functions are looked up by name because
+// MinGW's import libraries expect some of them in dxgi.dll, and the program would then not start.
+struct D3DKMT_OPENADAPTERFROMLUID { LUID AdapterLuid; UINT hAdapter; };
+struct D3DKMT_CLOSEADAPTER { UINT hAdapter; };
+struct D3DKMT_QUERYADAPTERINFO { UINT hAdapter; UINT Type; void* pPrivateDriverData; UINT PrivateDriverDataSize; };
+struct D3DKMT_ADAPTER_PERFDATA {
+    UINT32 PhysicalAdapterIndex;
+    ULONGLONG MemoryFrequency, MaxMemoryFrequency, MaxMemoryFrequencyOC, MemoryBandwidth, PCIEBandwidth;
+    ULONG FanRPM, Power, Temperature; // Temperature is in tenths of a degree
+    UCHAR PowerStateOverride;
+};
+static const UINT kAdapterPerfData = 62; // KMTQAITYPE_ADAPTERPERFDATA
+
+static int GetIntegratedTemperature() {
+    static const HMODULE gdi = GetModuleHandle(L"gdi32.dll");
+    static const auto open = (LONG(WINAPI*)(D3DKMT_OPENADAPTERFROMLUID*))GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
+    static const auto ask = (LONG(WINAPI*)(const D3DKMT_QUERYADAPTERINFO*))GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+    static const auto close = (LONG(WINAPI*)(const D3DKMT_CLOSEADAPTER*))GetProcAddress(gdi, "D3DKMTCloseAdapter");
+    if (!open || !ask || !close || !g_integrated.present) return kNoReading;
+
+    D3DKMT_OPENADAPTERFROMLUID adapter = {g_integrated.luid, 0};
+    if (open(&adapter) != 0) return kNoReading;
+    D3DKMT_ADAPTER_PERFDATA perf = {};
+    D3DKMT_QUERYADAPTERINFO query = {adapter.hAdapter, kAdapterPerfData, &perf, sizeof(perf)};
+    bool ok = ask(&query) == 0;
+    D3DKMT_CLOSEADAPTER done = {adapter.hAdapter};
+    close(&done);
+    int temp = (int)((perf.Temperature + 5) / 10);
+    return ok && temp > 0 && temp < 120 ? temp : kNoReading;
+}
+
 static const DEVPROPKEY kDevicePowerData = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 32};
 
 // Asks Windows for the NVIDIA GPU's power state. This reads what Windows already
@@ -463,7 +495,7 @@ static void Push(float (&history)[kHistoryLen], double value) {
     history[kHistoryLen - 1] = (float)value;
 }
 
-// CPU, GPU usage, memory, network and battery.
+// CPU, GPU usage, integrated GPU temperature, memory, network and battery.
 static DWORD WINAPI FastThread(LPVOID) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     EnumerateGPUs();
@@ -500,6 +532,7 @@ static DWORD WINAPI FastThread(LPVOID) {
         bool useDedicated = g_dedicated.present && (awake || !g_integrated.present);
         g_dedicatedAwake = g_dedicated.present && awake;
         const Gpu& gpu = useDedicated ? g_dedicated : g_integrated;
+        int integratedTemp = useDedicated ? kNoReading : GetIntegratedTemperature();
 
         ULONGLONG now = GetTickCount64();
         if (wifiReadAt == 0 || now - wifiReadAt >= kWifiInterval) {
@@ -514,6 +547,7 @@ static DWORD WINAPI FastThread(LPVOID) {
         Snapshot& s = g_snapshot;
         s.cpuUsage = (int)(cpu + 0.5);
         s.gpuUsage = (int)(gpu.usage + 0.5);
+        bool wasIntegrated = s.gpuIsIntegrated;
         s.gpuIsIntegrated = !useDedicated;
         s.ramUsage = (int)mem.dwMemoryLoad;
         s.ramTotalGB = (double)mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
@@ -529,6 +563,9 @@ static DWORD WINAPI FastThread(LPVOID) {
         if (now - g_lenovoUpdatedAt > kLenovoStaleAfter) {
             s.cpuTemp = s.cpuFan = s.gpuTemp = s.gpuFan = kNoReading;
         }
+        // LenovoThread fills in the NVIDIA GPU's temperature.
+        if (!useDedicated) s.gpuTemp = integratedTemp;
+        else if (wasIntegrated) s.gpuTemp = kNoReading;
         ReleaseSRWLockExclusive(&g_lock);
 
         PostMessage(g_window, g_message, 0, 0);
@@ -554,7 +591,7 @@ struct FanFilter {
     }
 };
 
-// Fan RPM and temperatures. Separate from FastThread because WMI can be slow or hang.
+// Fan RPM, CPU and NVIDIA temperatures. Separate from FastThread because WMI can be slow or hang.
 static DWORD WINAPI LenovoThread(LPVOID) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
@@ -588,9 +625,8 @@ static DWORD WINAPI LenovoThread(LPVOID) {
         unsigned long gpuRpm = GetLenovoFeatureValue(0x04030002);
         if (gpuRpm == 0) gpuRpm = GetLenovoFanMethodSpeed(1);
 
-        // The integrated GPU is part of the CPU chip, so it shares the CPU's temperature.
-        // The Lenovo GPU sensor belongs to the NVIDIA GPU.
-        unsigned long gpuTemp = cpuTemp;
+        // The Lenovo GPU sensor belongs to the NVIDIA GPU. FastThread reads the integrated one.
+        unsigned long gpuTemp = 0;
         if (g_dedicatedAwake) {
             gpuTemp = GetLenovoFeatureValue(0x05050000);
             if (gpuTemp == 0) gpuTemp = GetLenovoFanMethodTemperature(4);
@@ -605,7 +641,7 @@ static DWORD WINAPI LenovoThread(LPVOID) {
             auto valid = [](unsigned long t) { return t > 0 && t < 120 ? (int)t : kNoReading; };
             AcquireSRWLockExclusive(&g_lock);
             g_snapshot.cpuTemp = valid(cpuTemp);
-            g_snapshot.gpuTemp = valid(gpuTemp);
+            if (!g_snapshot.gpuIsIntegrated) g_snapshot.gpuTemp = valid(gpuTemp);
             g_snapshot.cpuFan = answered ? cpuFan.Update(cpuRpm) : kNoReading;
             g_snapshot.gpuFan = answered ? gpuFan.Update(gpuRpm) : kNoReading;
             g_lenovoUpdatedAt = GetTickCount64();

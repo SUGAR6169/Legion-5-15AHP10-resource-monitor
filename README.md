@@ -8,7 +8,7 @@ A lightweight native Win32 desktop resource monitor specifically built for the *
 
 - **Three layouts, one button**: Switch between expanded, compact and slim. The button stays at the same point on the screen while the widget changes shape around it. The widget remembers its layout and position.
 - **CPU**: Usage, history graph, temperature and fan RPM.
-- **GPU**: Usage, history graph, temperature and fan RPM for the NVIDIA GPU. While that GPU is asleep, the widget shows the integrated Radeon 780M instead, labelled "iGPU" in the compact and slim layouts. The integrated GPU is part of the CPU chip, so it shows the CPU's temperature.
+- **GPU**: Usage, history graph, temperature and fan RPM for the NVIDIA GPU. While that GPU is asleep, the widget shows the integrated Radeon 780M instead, labelled "iGPU" in the compact and slim layouts. The Radeon's temperature comes from Windows, not from the CPU's sensor.
 - **Memory, network and battery**: Memory use, download and upload speed, and charge.
 - **Heat warning**: A temperature of 80°C or higher turns orange with a warning icon.
 - **Light on resources**: Sensors are read in the background, the widget redraws only when something visible changes, and it slows down while a full-screen app is running and stops while the display is off. It draws with GDI+ and DirectWrite on the CPU, so no 3D graphics driver is loaded.
@@ -62,6 +62,10 @@ To launch the monitor automatically on Windows startup with Administrator privil
 
 1. Right-click `Install_AutoStart.bat` and choose **Run as Administrator**.
 2. This creates a Task Scheduler task set to launch `widget.exe` on user login with highest privileges (`-RunLevel Highest`) that also runs on battery and has no time limit.
+
+## Credits
+
+The fan icon is from [Bootstrap Icons](https://github.com/twbs/icons), MIT License, Copyright (c) The Bootstrap Authors.
 
 ## License
 

@@ -47,7 +47,7 @@ static const wchar_t kClassName[] = L"ResourceMonitorWidget";
 static const wchar_t kSettingsKey[] = L"Software\\ResourceMonitorWidget";
 
 typedef DWORD Colour; // 0xRRGGBB
-static const BYTE kOpacity = 242; // of the whole widget, 95%
+static const BYTE kOpacity = 217; // of the whole widget, 85%
 static const Colour kSurface = 0x15171B;
 static const Colour kText = 0xF4F6F9;
 static const Colour kLabel = 0xD5DAE2;
@@ -209,24 +209,49 @@ static void Bar(float x, float y, float width, float height, Colour color) {
 // Icons, centred on (cx, cy)
 // ---------------------------------------------------------------------------
 
+// The "fan" icon from Bootstrap Icons (MIT License, Copyright (c) The Bootstrap Authors), kept as
+// curves so it is sharp at any size and needs no image file or SVG library.
 static void FanIcon(float cx, float cy) {
-    // One blade pointing up from the hub at (0, 0), drawn three times.
-    static const Gdiplus::PointF blade[] = {{-1.6f, -2.6f}, {-5.6f, -5.0f}, {-5.0f, -11.0f}, {0.6f, -11.0f},
-                                            {6.0f, -11.0f}, {6.6f, -6.4f}, {2.6f, -2.0f}};
-    const float scale = 0.6f;
+    // Six blades around the hub at (0, 0): a start point each, then three points per curve.
+    static const Gdiplus::PointF points[] = {
+        {2.0f, -5.0f}, {2.0f, -3.69f}, {1.7f, -2.49f}, {1.2f, -1.6f}, {0.78f, -1.92f}, {0.24f, -2.06f}, {-0.28f, -1.98f}, {-0.56f, -2.96f}, {-1.19f,
+        -4.02f}, {-2.12f, -4.95f}, {-2.28f, -5.11f}, {-2.44f, -5.26f}, {-2.61f, -5.4f}, {-1.8f, -5.8f}, {-0.9f, -6.0f}, {0.0f, -6.0f}, {0.69f, -6.0f},
+        {1.36f, -5.88f}, {1.97f, -5.67f}, {1.99f, -5.45f}, {2.0f, -5.23f}, {2.0f, -5.0f},
+        {2.0f, 0.0f}, {2.0f, 0.07f}, {2.0f, 0.15f}, {1.99f, 0.22f}, {3.01f, 0.2f}, {4.19f, -0.14f}, {5.32f, -0.79f}, {5.51f, -0.9f}, {5.7f, -1.02f},
+        {5.89f, -1.15f}, {5.58f, -2.71f}, {4.68f, -4.08f}, {3.36f, -4.97f}, {3.32f, -4.76f}, {3.27f, -4.54f}, {3.21f, -4.33f}, {2.87f, -3.06f},
+        {2.27f, -1.99f}, {1.56f, -1.25f}, {1.83f, -0.91f}, {2.0f, -0.47f}, {2.0f, 0.0f},
+        {1.86f, 0.73f}, {1.67f, 1.23f}, {1.28f, 1.63f}, {0.79f, 1.84f}, {1.32f, 2.71f}, {2.2f, 3.56f}, {3.33f, 4.21f}, {3.53f, 4.33f}, {3.73f, 4.44f},
+        {3.93f, 4.53f}, {5.14f, 3.49f}, {5.87f, 2.01f}, {5.99f, 0.42f}, {5.78f, 0.49f}, {5.57f, 0.56f}, {5.35f, 0.62f}, {4.08f, 0.96f}, {2.85f,
+        0.97f}, {1.86f, 0.73f},
+        {0.0f, 2.0f}, {-0.45f, 2.0f}, {-0.87f, 1.85f}, {-1.2f, 1.6f}, {-1.69f, 2.49f}, {-2.0f, 3.68f}, {-2.0f, 4.99f}, {-2.0f, 5.22f}, {-1.99f,
+        5.45f}, {-1.97f, 5.67f}, {-1.34f, 5.89f}, {-0.67f, 6.0f}, {0.0f, 6.0f}, {0.94f, 6.0f}, {1.83f, 5.78f}, {2.62f, 5.4f}, {2.45f, 5.25f}, {2.29f,
+        5.1f}, {2.13f, 4.94f}, {1.2f, 4.01f}, {0.57f, 2.96f}, {0.29f, 1.98f}, {0.2f, 1.99f}, {0.1f, 2.0f}, {0.0f, 2.0f},
+        {-2.0f, 0.0f}, {-2.0f, -0.08f}, {-2.0f, -0.16f}, {-1.99f, -0.24f}, {-3.01f, -0.22f}, {-4.19f, 0.11f}, {-5.33f, 0.77f}, {-5.52f, 0.88f},
+        {-5.71f, 1.0f}, {-5.89f, 1.13f}, {-5.6f, 2.69f}, {-4.69f, 4.07f}, {-3.37f, 4.97f}, {-3.33f, 4.75f}, {-3.28f, 4.53f}, {-3.22f, 4.31f}, {-2.88f,
+        3.05f}, {-2.28f, 1.97f}, {-1.57f, 1.24f}, {-1.85f, 0.89f}, {-2.0f, 0.45f}, {-2.0f, 0.0f},
+        {-5.35f, -0.63f}, {-4.08f, -0.97f}, {-2.85f, -0.99f}, {-1.86f, -0.74f}, {-1.66f, -1.23f}, {-1.28f, -1.63f}, {-0.79f, -1.84f}, {-1.31f,
+        -2.71f}, {-2.19f, -3.57f}, {-3.33f, -4.23f}, {-3.52f, -4.34f}, {-3.72f, -4.44f}, {-3.92f, -4.54f}, {-5.13f, -3.5f}, {-5.87f, -2.02f}, {-5.98f,
+        -0.43f}, {-5.78f, -0.51f}, {-5.57f, -0.57f}, {-5.35f, -0.63f},
+    };
+    static const int counts[] = {22, 22, 19, 25, 22, 19};
+    const float scale = 0.875f; // 14 pixels across
     Gdiplus::GraphicsPath path;
-    path.AddBeziers(blade, 7);
-    path.CloseFigure();
+    const Gdiplus::PointF* blade = points;
+    for (int count : counts) {
+        path.StartFigure();
+        path.AddBeziers(blade, count);
+        path.CloseFigure();
+        blade += count;
+    }
     Gdiplus::SolidBrush brush(Ink(kMuted));
+    Gdiplus::Pen ring(Ink(kMuted), 1.0f);
     Gdiplus::GraphicsState saved = g_shapes->Save();
     g_shapes->TranslateTransform(cx, cy);
     g_shapes->ScaleTransform(scale, scale);
-    for (int i = 0; i < 3; ++i) {
-        g_shapes->FillPath(&brush, &path);
-        g_shapes->RotateTransform(120.0f);
-    }
+    g_shapes->FillPath(&brush, &path);
+    g_shapes->FillEllipse(&brush, -1.0f, -1.0f, 2.0f, 2.0f);
+    g_shapes->DrawEllipse(&ring, -7.5f, -7.5f, 15.0f, 15.0f);
     g_shapes->Restore(saved);
-    Dot(cx, cy, 2.0f * scale, kMuted);
 }
 
 static void ArrowIcon(float cx, float cy, bool down) {
