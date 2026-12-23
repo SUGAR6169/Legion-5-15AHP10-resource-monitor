@@ -5,1578 +5,816 @@
 #define _UNICODE
 #endif
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <d2d1.h>
+#include "sensors.h"
+#include <windowsx.h>
+#include <objidl.h>
 #include <dwrite.h>
-#include <dwmapi.h>
-#include <wincodec.h>
-#include <pdh.h>
-#include <pdhmsg.h>
-#include <dxgi.h>
-#include <string>
-#include <wbemidl.h>
-#include <comdef.h>
-#include <cstdint>
-#include <wlanapi.h>
-
-#pragma comment(lib, "wlanapi.lib")
-
-std::wstring GetWifiSSID() {
-    HANDLE hClient = NULL;
-    DWORD dwMaxClient = 2; 
-    DWORD dwCurVersion = 0;
-    std::wstring ssid = L"Unknown";
-
-    if (WlanOpenHandle(dwMaxClient, NULL, &dwCurVersion, &hClient) != ERROR_SUCCESS) {
-        return L"Ethernet / Unknown";
-    }
-
-    PWLAN_INTERFACE_INFO_LIST pIfList = NULL;
-    if (WlanEnumInterfaces(hClient, NULL, &pIfList) == ERROR_SUCCESS && pIfList != NULL) {
-        for (int i = 0; i < (int)pIfList->dwNumberOfItems; i++) {
-            PWLAN_INTERFACE_INFO pIfInfo = (WLAN_INTERFACE_INFO *)&pIfList->InterfaceInfo[i];
-            if (pIfInfo->isState == wlan_interface_state_connected) {
-                DWORD dwDataSize = 0;
-                PWLAN_CONNECTION_ATTRIBUTES pConnInfo = NULL;
-                if (WlanQueryInterface(hClient, &pIfInfo->InterfaceGuid, wlan_intf_opcode_current_connection, NULL, &dwDataSize, (PVOID*)&pConnInfo, NULL) == ERROR_SUCCESS && pConnInfo != NULL) {
-                    if (pConnInfo->wlanAssociationAttributes.dot11Ssid.uSSIDLength > 0) {
-                        int len = MultiByteToWideChar(CP_UTF8, 0, (LPCCH)pConnInfo->wlanAssociationAttributes.dot11Ssid.ucSSID, pConnInfo->wlanAssociationAttributes.dot11Ssid.uSSIDLength, NULL, 0);
-                        if (len > 0) {
-                            std::wstring wstr(len, 0);
-                            MultiByteToWideChar(CP_UTF8, 0, (LPCCH)pConnInfo->wlanAssociationAttributes.dot11Ssid.ucSSID, pConnInfo->wlanAssociationAttributes.dot11Ssid.uSSIDLength, &wstr[0], len);
-                            ssid = wstr;
-                        }
-                    }
-                    WlanFreeMemory(pConnInfo);
-                    break;
-                }
-            }
-        }
-        WlanFreeMemory(pIfList);
-    }
-    WlanCloseHandle(hClient, NULL);
-    return ssid;
-}
-
-#pragma comment(lib, "wbemuuid.lib")
-#pragma comment(lib, "oleaut32.lib")
-
-// WMI Globals
-IWbemServices* g_pSvc = NULL;
-IWbemLocator* g_pLoc = NULL;
-unsigned int g_cpuTemp = 0;
-unsigned int g_cpuFan = 0;
-
-// ADL Types
-typedef void* (__stdcall *ADL_MAIN_MALLOC_CALLBACK)(int);
-typedef void* ADL_CONTEXT_HANDLE;
-
-typedef struct ADLODNFanControl {
-    int iMode;
-    int iFanControlMode;
-    int iCurrentFanSpeedMode;
-    int iCurrentFanSpeed;
-    int iTargetFanSpeed;
-    int iTargetTemperature;
-    int iMinPerformanceClock;
-    int iMinFanLimit;
-} ADLODNFanControl;
-
-typedef struct AdapterInfo {
-    int iSize;
-    int iAdapterIndex;
-    char strUDID[256];
-    int iBusNumber;
-    int iDeviceNumber;
-    int iFunctionNumber;
-    int iVendorID;
-    char strAdapterName[256];
-    char strDisplayName[256];
-    int iPresent;
-    int iExist;
-    char strDriverPath[256];
-    char strDriverPathExt[256];
-    char strPNPString[256];
-    int iOSDisplayIndex;
-} AdapterInfo, *LPAdapterInfo;
-
-typedef int (*ADL2_MAIN_CONTROL_CREATE)(ADL_MAIN_MALLOC_CALLBACK, int, ADL_CONTEXT_HANDLE*);
-typedef int (*ADL2_MAIN_CONTROL_DESTROY)(ADL_CONTEXT_HANDLE);
-typedef int (*ADL2_OVERDRIVEN_TEMPERATURE_GET)(ADL_CONTEXT_HANDLE, int, int, int*);
-typedef int (*ADL2_OVERDRIVEN_FANCONTROL_GET)(ADL_CONTEXT_HANDLE, int, ADLODNFanControl*);
-typedef int (*ADL2_ADAPTER_ADAPTERINFO_GET)(ADL_CONTEXT_HANDLE, LPAdapterInfo, int);
-typedef int (*ADL2_OVERDRIVE6_TEMPERATURE_GET)(ADL_CONTEXT_HANDLE, int, int*);
-
-ADL2_MAIN_CONTROL_DESTROY g_pADL2_Main_Control_Destroy = NULL;
-
-HMODULE g_hAdl = NULL;
-ADL_CONTEXT_HANDLE g_adlContext = NULL;
-ADL2_OVERDRIVEN_TEMPERATURE_GET pADL2_OverdriveN_Temperature_Get = NULL;
-ADL2_OVERDRIVEN_FANCONTROL_GET pADL2_OverdriveN_FanControl_Get = NULL;
-ADL2_ADAPTER_ADAPTERINFO_GET pADL2_Adapter_AdapterInfo_Get = NULL;
-ADL2_OVERDRIVE6_TEMPERATURE_GET pADL2_Overdrive6_Temperature_Get = NULL;
-int g_amdAdapterIndex = -1;
-
-void* __stdcall ADL_Main_Memory_Alloc(int iSize) { return malloc(iSize); }
-
-void InitWMI() {
-    HRESULT hres = CoInitializeSecurity(
-        NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT,
-        RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
-        
-    hres = CoCreateInstance(CLSID_WbemLocator, 0, CLSCTX_INPROC_SERVER, IID_IWbemLocator, (LPVOID *)&g_pLoc);
-    if (SUCCEEDED(hres) && g_pLoc) {
-        BSTR resource = SysAllocString(L"ROOT\\WMI");
-        hres = g_pLoc->ConnectServer(resource, NULL, NULL, 0, 0, 0, 0, &g_pSvc);
-        if (SUCCEEDED(hres)) {
-            CoSetProxyBlanket(g_pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
-        }
-        SysFreeString(resource);
-    }
-}
-
-std::wstring g_lenovoWmiPath;
-IWbemClassObject* g_pLenovoInParamsDef = nullptr;
-
-std::wstring g_lenovoFanMethodPath;
-IWbemClassObject* g_pLenovoFanInParamsDef_Speed = nullptr;
-IWbemClassObject* g_pLenovoFanInParamsDef_Temp = nullptr;
-
-void InitLenovoWMI() {
-    if (!g_pSvc) return;
-
-    IEnumWbemClassObject* pEnum = nullptr;
-    if (FAILED(g_pSvc->CreateInstanceEnum(_bstr_t(L"LENOVO_OTHER_METHOD"), WBEM_FLAG_SHALLOW, nullptr, &pEnum))) return;
-
-    IWbemClassObject* pInstance = nullptr;
-    ULONG uReturned = 0;
-    if (FAILED(pEnum->Next(WBEM_INFINITE, 1, &pInstance, &uReturned)) || uReturned == 0) {
-        pEnum->Release();
-        return;
-    }
-
-    IWbemClassObject* pClass = nullptr;
-    if (SUCCEEDED(g_pSvc->GetObject(_bstr_t(L"LENOVO_OTHER_METHOD"), 0, nullptr, &pClass, nullptr))) {
-        pClass->GetMethod(L"GetFeatureValue", 0, &g_pLenovoInParamsDef, nullptr);
-        pClass->Release();
-    }
-
-    VARIANT vPath;
-    VariantInit(&vPath);
-    if (SUCCEEDED(pInstance->Get(L"__RELPATH", 0, &vPath, nullptr, nullptr)) && vPath.vt == VT_BSTR && vPath.bstrVal) {
-        g_lenovoWmiPath = vPath.bstrVal;
-    }
-    VariantClear(&vPath);
-    pInstance->Release();
-    pEnum->Release();
-}
-
-void InitLenovoFanMethodWMI() {
-    if (!g_pSvc) return;
-
-    IEnumWbemClassObject* pEnum = nullptr;
-    if (FAILED(g_pSvc->CreateInstanceEnum(_bstr_t(L"LENOVO_FAN_METHOD"), WBEM_FLAG_SHALLOW, nullptr, &pEnum))) return;
-
-    IWbemClassObject* pInstance = nullptr;
-    ULONG uReturned = 0;
-    if (FAILED(pEnum->Next(WBEM_INFINITE, 1, &pInstance, &uReturned)) || uReturned == 0) {
-        pEnum->Release();
-        return;
-    }
-
-    IWbemClassObject* pClass = nullptr;
-    if (SUCCEEDED(g_pSvc->GetObject(_bstr_t(L"LENOVO_FAN_METHOD"), 0, nullptr, &pClass, nullptr)) && pClass) {
-        pClass->GetMethod(L"Fan_GetCurrentFanSpeed", 0, &g_pLenovoFanInParamsDef_Speed, nullptr);
-        pClass->GetMethod(L"Fan_GetCurrentSensorTemperature", 0, &g_pLenovoFanInParamsDef_Temp, nullptr);
-        pClass->Release();
-    }
-
-    VARIANT vPath;
-    VariantInit(&vPath);
-    if (SUCCEEDED(pInstance->Get(L"__RELPATH", 0, &vPath, nullptr, nullptr)) && vPath.vt == VT_BSTR && vPath.bstrVal) {
-        g_lenovoFanMethodPath = vPath.bstrVal;
-    }
-    VariantClear(&vPath);
-    pInstance->Release();
-    pEnum->Release();
-}
-
-unsigned long GetLenovoFeatureValue(uint32_t id) {
-    if (!g_pSvc || g_lenovoWmiPath.empty() || !g_pLenovoInParamsDef) return 0;
-
-    IWbemClassObject* pInParams = nullptr;
-    g_pLenovoInParamsDef->SpawnInstance(0, &pInParams);
-
-    VARIANT vIDs;
-    VariantInit(&vIDs);
-    vIDs.vt = VT_I4;
-    vIDs.lVal = (long)id;
-    pInParams->Put(L"IDs", 0, &vIDs, 0);
-    VariantClear(&vIDs);
-
-    IWbemClassObject* pOutParams = nullptr;
-    unsigned long val = 0;
-    if (SUCCEEDED(g_pSvc->ExecMethod(_bstr_t(g_lenovoWmiPath.c_str()), _bstr_t(L"GetFeatureValue"), 0, nullptr, pInParams, &pOutParams, nullptr)) && pOutParams) {
-        VARIANT vReturn, vValue;
-        VariantInit(&vReturn);
-        VariantInit(&vValue);
-        pOutParams->Get(L"ReturnValue", 0, &vReturn, nullptr, nullptr);
-        if (FAILED(pOutParams->Get(L"Value", 0, &vValue, nullptr, nullptr)) || vValue.vt == VT_EMPTY) {
-            pOutParams->Get(L"value", 0, &vValue, nullptr, nullptr);
-        }
-        
-        if (vValue.vt == VT_UI4 || vValue.vt == VT_I4) {
-            val = vValue.ulVal;
-        }
-        
-        VariantClear(&vReturn);
-        VariantClear(&vValue);
-        pOutParams->Release();
-    }
-    pInParams->Release();
-    return val;
-}
-
-unsigned long GetLenovoFanMethodSpeed(int fanId) {
-    if (!g_pSvc || !g_pLenovoFanInParamsDef_Speed || g_lenovoFanMethodPath.empty()) return 0;
-
-    IWbemClassObject* pInParams = nullptr;
-    g_pLenovoFanInParamsDef_Speed->SpawnInstance(0, &pInParams);
-
-    VARIANT vFanID;
-    VariantInit(&vFanID);
-    vFanID.vt = VT_I4;
-    vFanID.lVal = fanId;
-    pInParams->Put(L"FanID", 0, &vFanID, 0);
-
-    IWbemClassObject* pOutParams = nullptr;
-    unsigned long val = 0;
-    if (SUCCEEDED(g_pSvc->ExecMethod(_bstr_t(g_lenovoFanMethodPath.c_str()), _bstr_t(L"Fan_GetCurrentFanSpeed"), 0, nullptr, pInParams, &pOutParams, nullptr)) && pOutParams) {
-        VARIANT vSpeed;
-        VariantInit(&vSpeed);
-        if (SUCCEEDED(pOutParams->Get(L"CurrentFanSpeed", 0, &vSpeed, nullptr, nullptr))) {
-            if (vSpeed.vt == VT_I4 || vSpeed.vt == VT_UI4) {
-                val = vSpeed.ulVal;
-            }
-            VariantClear(&vSpeed);
-        }
-        pOutParams->Release();
-    }
-
-    VariantClear(&vFanID);
-    pInParams->Release();
-
-    return val;
-}
-
-unsigned long GetLenovoFanMethodTemperature(int sensorId) {
-    if (!g_pSvc || !g_pLenovoFanInParamsDef_Temp || g_lenovoFanMethodPath.empty()) return 0;
-
-    IWbemClassObject* pInParams = nullptr;
-    g_pLenovoFanInParamsDef_Temp->SpawnInstance(0, &pInParams);
-
-    VARIANT vSensorID;
-    VariantInit(&vSensorID);
-    vSensorID.vt = VT_I4;
-    vSensorID.lVal = sensorId;
-    pInParams->Put(L"SensorID", 0, &vSensorID, 0);
-
-    IWbemClassObject* pOutParams = nullptr;
-    unsigned long val = 0;
-    if (SUCCEEDED(g_pSvc->ExecMethod(_bstr_t(g_lenovoFanMethodPath.c_str()), _bstr_t(L"Fan_GetCurrentSensorTemperature"), 0, nullptr, pInParams, &pOutParams, nullptr)) && pOutParams) {
-        VARIANT vTemp;
-        VariantInit(&vTemp);
-        if (SUCCEEDED(pOutParams->Get(L"CurrentSensorTemperature", 0, &vTemp, nullptr, nullptr))) {
-            if (vTemp.vt == VT_I4 || vTemp.vt == VT_UI4) {
-                val = vTemp.ulVal;
-            }
-            VariantClear(&vTemp);
-        }
-        pOutParams->Release();
-    }
-
-    VariantClear(&vSensorID);
-    pInParams->Release();
-
-    return val;
-}
-
-void InitADL() {
-    g_hAdl = LoadLibrary(L"atiadlxx.dll");
-    if (!g_hAdl) g_hAdl = LoadLibrary(L"atiadlxy.dll");
-    if (g_hAdl) {
-        ADL2_MAIN_CONTROL_CREATE pADL2_Main_Control_Create = (ADL2_MAIN_CONTROL_CREATE)GetProcAddress(g_hAdl, "ADL2_Main_Control_Create");
-        if (pADL2_Main_Control_Create) pADL2_Main_Control_Create(ADL_Main_Memory_Alloc, 1, &g_adlContext);
-        g_pADL2_Main_Control_Destroy = (ADL2_MAIN_CONTROL_DESTROY)GetProcAddress(g_hAdl, "ADL2_Main_Control_Destroy");
-        
-        pADL2_OverdriveN_Temperature_Get = (ADL2_OVERDRIVEN_TEMPERATURE_GET)GetProcAddress(g_hAdl, "ADL2_OverdriveN_Temperature_Get");
-        pADL2_Overdrive6_Temperature_Get = (ADL2_OVERDRIVE6_TEMPERATURE_GET)GetProcAddress(g_hAdl, "ADL2_Overdrive6_Temperature_Get");
-        pADL2_OverdriveN_FanControl_Get = (ADL2_OVERDRIVEN_FANCONTROL_GET)GetProcAddress(g_hAdl, "ADL2_OverdriveN_FanControl_Get");
-        pADL2_Adapter_AdapterInfo_Get = (ADL2_ADAPTER_ADAPTERINFO_GET)GetProcAddress(g_hAdl, "ADL2_Adapter_AdapterInfo_Get");
-
-        if (g_adlContext && pADL2_Adapter_AdapterInfo_Get) {
-            AdapterInfo info[16] = {0};
-            if (pADL2_Adapter_AdapterInfo_Get(g_adlContext, info, sizeof(info)) == 0) {
-                for (int i = 0; i < 16; i++) {
-                    if (info[i].iExist && info[i].iVendorID == 0x1002) {
-                        g_amdAdapterIndex = info[i].iAdapterIndex;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-// NVML Types
-typedef enum nvmlReturn_enum {
-    NVML_SUCCESS = 0
-} nvmlReturn_t;
-typedef void* nvmlDevice_t;
-
-typedef nvmlReturn_t (*nvmlInit_v2_t)(void);
-typedef nvmlReturn_t (*nvmlShutdown_t)(void);
-typedef nvmlReturn_t (*nvmlDeviceGetHandleByIndex_v2_t)(unsigned int, nvmlDevice_t*);
-typedef nvmlReturn_t (*nvmlDeviceGetTemperature_t)(nvmlDevice_t, int, unsigned int*);
-typedef nvmlReturn_t (*nvmlDeviceGetFanSpeed_t)(nvmlDevice_t, unsigned int*);
-
-HMODULE g_hNvml = NULL;
-nvmlInit_v2_t pnvmlInit_v2 = NULL;
-nvmlShutdown_t pnvmlShutdown = NULL;
-nvmlDeviceGetHandleByIndex_v2_t pnvmlDeviceGetHandleByIndex_v2 = NULL;
-nvmlDeviceGetTemperature_t pnvmlDeviceGetTemperature = NULL;
-nvmlDeviceGetFanSpeed_t pnvmlDeviceGetFanSpeed = NULL;
-nvmlDevice_t g_nvmlDevice = NULL;
-
-void InitNVML() {
-    g_hNvml = LoadLibrary(L"nvml.dll");
-    if (g_hNvml) {
-        pnvmlInit_v2 = (nvmlInit_v2_t)GetProcAddress(g_hNvml, "nvmlInit_v2");
-        pnvmlShutdown = (nvmlShutdown_t)GetProcAddress(g_hNvml, "nvmlShutdown");
-        pnvmlDeviceGetHandleByIndex_v2 = (nvmlDeviceGetHandleByIndex_v2_t)GetProcAddress(g_hNvml, "nvmlDeviceGetHandleByIndex_v2");
-        pnvmlDeviceGetTemperature = (nvmlDeviceGetTemperature_t)GetProcAddress(g_hNvml, "nvmlDeviceGetTemperature");
-        pnvmlDeviceGetFanSpeed = (nvmlDeviceGetFanSpeed_t)GetProcAddress(g_hNvml, "nvmlDeviceGetFanSpeed");
-        
-        if (pnvmlInit_v2 && pnvmlInit_v2() == NVML_SUCCESS && pnvmlDeviceGetHandleByIndex_v2) {
-            pnvmlDeviceGetHandleByIndex_v2(0, &g_nvmlDevice);
-        }
-    }
-}
-
-#include <cwchar>
-#include <cmath>
-#include <deque>
-#include <vector>
-#include <map>
+#include <gdiplus.h>
 #include <algorithm>
+#include <cmath>
+#include <cwchar>
+#include <string>
 
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "kernel32.lib")
-#pragma comment(lib, "d2d1.lib")
-#pragma comment(lib, "dwrite.lib")
-#pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "pdh.lib")
-#pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "windowscodecs.lib")
+// ---------------------------------------------------------------------------
+// Layout. All sizes are in DIPs, so they scale with the display.
+//
+// The layout button sits at the same distance from the same corner in every layout, and that
+// corner never moves when the layout changes. So the button stays under the mouse and the
+// widget changes shape around it.
+// ---------------------------------------------------------------------------
 
-#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
-#define DWMWA_WINDOW_CORNER_PREFERENCE 33
-#endif
-#ifndef DWMWCP_ROUND
-#define DWMWCP_ROUND 2
-#endif
+enum Mode { Expanded, Compact, Slim, ModeCount };
 
-template <class T> void SafeRelease(T** ppT) {
-    if (*ppT) {
-        (*ppT)->Release();
-        *ppT = NULL;
+struct Size { float width, height; };
+struct Rect { float left, top, right, bottom; };
+
+static const Size kModeSize[ModeCount] = {{320.0f, 234.0f}, {320.0f, 104.0f}, {696.0f, 40.0f}};
+static const wchar_t* const kModeName[ModeCount] = {L"expanded", L"compact", L"slim"};
+
+static const float kPad = 16.0f;
+static const float kSlimPad = 12.0f;
+static const float kButton = 22.0f;
+static const float kButtonMargin = 9.0f; // from the widget's edge to the outer button
+static const float kButtonGap = 8.0f; // keeps a click on the layout button from hitting close
+static const float kButtonsWidth = kButtonMargin + 2 * kButton + kButtonGap;
+static const float kStripCentre = 20.0f; // from the widget's edge to the middle of the button row
+static const float kStripHeight = 38.0f;
+static const int kHotTemp = 80;
+static const int kLowBattery = 20;
+
+static const UINT WM_APP_SENSORS = WM_APP + 1;
+static const wchar_t kClassName[] = L"ResourceMonitorWidget";
+static const wchar_t kSettingsKey[] = L"Software\\ResourceMonitorWidget";
+
+typedef DWORD Colour; // 0xRRGGBB
+static const BYTE kOpacity = 217; // of the background, 85%. Text, icons and lines are solid.
+static const float kCornerRadius = 8.0f;
+static const Colour kSurface = 0x15171B;
+static const Colour kText = 0xF4F6F9;
+static const Colour kLabel = 0xD5DAE2;
+static const Colour kMuted = 0xB4BAC4;
+static const Colour kFaint = 0x8B93A1;
+static const Colour kLine = 0x2C3038;
+static const Colour kAccent = 0x4C9BE8;
+static const Colour kHot = 0xFF8A65;
+static const Colour kOnHot = 0x1A0D0A;
+
+// ---------------------------------------------------------------------------
+// State. Everything here belongs to the UI thread.
+// ---------------------------------------------------------------------------
+
+enum Hover { HoverNone, HoverMode, HoverClose, HoverNetwork, HoverBattery, HoverElsewhere };
+
+static HWND g_hwnd = NULL;
+static float g_dpiScale = 1.0f;
+static Mode g_mode = Expanded;
+static Hover g_hover = HoverNone;
+static bool g_exiting = false;
+static bool g_closePressed = false; // the mouse went down on the close button and is still down
+static Snapshot g_data;
+static std::wstring g_drawnKey; // what is on screen now, to skip needless redraws
+
+// Which corner stays put: normally the top right. Near the left or bottom edge of the screen,
+// where the larger layouts would not fit, the button row moves to the other side.
+static bool g_buttonsLeft = false;
+static bool g_stripBottom = false;
+
+// Plain CPU drawing: GDI+ for shapes, DirectWrite for text. Direct2D would load a full 3D
+// graphics driver into the process, which is a lot of memory for one small redraw a second.
+static IDWriteFactory* g_pDWriteFactory = NULL;
+static IDWriteBitmapRenderTarget* g_canvas = NULL;
+static IDWriteRenderingParams* g_textParams = NULL;
+static Gdiplus::Graphics* g_shapes = NULL;
+
+enum Font { Small, SmallBold, LabelBold, TempBold, CompactBold, Percent, Big, FontCount };
+static IDWriteTextFormat* g_fonts[FontCount] = {};
+
+template <class T> static void SafeRelease(T** p) {
+    if (*p) {
+        (*p)->Release();
+        *p = NULL;
     }
 }
 
-// Global state
-HWND g_hwnd = NULL;
-ID2D1Factory* g_pD2DFactory = NULL;
-ID2D1HwndRenderTarget* g_pRenderTarget = NULL;
-IDWriteFactory* g_pDWriteFactory = NULL;
+// ---------------------------------------------------------------------------
+// Drawing helpers
+// ---------------------------------------------------------------------------
 
-IDWriteTextFormat* g_pFormatHeader = NULL;  // for CPU/GPU title
-IDWriteTextFormat* g_pFormatHeaderHardware = NULL; // hardware title
-IDWriteTextFormat* g_pFormatSub = NULL;     // small labels
+static Gdiplus::Color Ink(Colour c, BYTE alpha = 255) { return Gdiplus::Color(alpha, (BYTE)(c >> 16), (BYTE)(c >> 8), (BYTE)c); }
 
-IDWriteTextFormat* g_pFormatLarge = NULL;   // big values
-IDWriteTextFormat* g_pFormatTitle = NULL;   // Resource Monitor title
-IDWriteTextFormat* g_pFormatCloseNormal = NULL;// Close button normal
-IDWriteTextFormat* g_pFormatCloseBold = NULL;// Close button hover bold
-IDWriteTextFormat* g_pFormatHeaderRight = NULL;
-IDWriteTextFormat* g_pFormatSubRight = NULL;
-bool g_isCloseHovered = false;
-bool g_isToggleHovered = false;
-bool g_isCompactMode = false;
-bool g_isHandleHovered = false;
-bool g_isTrackingMouse = false;
-float g_currentHeight = 430.0f;
-float g_targetHeight = 430.0f;
-bool g_isAnimating = false;
+// Lets a DirectWrite text layout draw onto the canvas.
+class TextRenderer : public IDWriteTextRenderer {
+public:
+    COLORREF color = 0;
 
-IWICImagingFactory* g_pWICFactory = NULL;
-ID2D1Bitmap* g_pCpuLogo = NULL;
-ID2D1Bitmap* g_pGpuLogo = NULL;
-ID2D1Bitmap* g_pRamLogo = NULL;
-ID2D1Bitmap* g_pNetworkLogo = NULL;
-
-ID2D1Bitmap* g_pBatteryChargingLogo = NULL;
-ID2D1Bitmap* g_pBatteryEmptyLogo = NULL;
-ID2D1Bitmap* g_pBatteryFullLogo = NULL;
-ID2D1Bitmap* g_pBatteryHalfLogo = NULL;
-ID2D1Bitmap* g_pBatteryOneQuarterLogo = NULL;
-ID2D1Bitmap* g_pBatteryThreeQuartersLogo = NULL;
-ID2D1Bitmap* g_pSmartChargedLogo = NULL;
-ID2D1Bitmap* g_pDownloadLogo = NULL;
-ID2D1Bitmap* g_pUploadLogo = NULL;
-ID2D1Bitmap* g_pExpandLogo = NULL;
-
-void FormatNetworkSpeed(double bytesPerSec, wchar_t* buffer, size_t bufferSize) {
-    double bitsPerSec = bytesPerSec * 8.0;
-    if (bitsPerSec < 1000.0) {
-        swprintf_s(buffer, bufferSize, L"%.0f bps", bitsPerSec);
-    } else if (bitsPerSec < 1000.0 * 1000.0) {
-        swprintf_s(buffer, bufferSize, L"%.0f Kbps", bitsPerSec / 1000.0);
-    } else if (bitsPerSec < 1000.0 * 1000.0 * 1000.0) {
-        swprintf_s(buffer, bufferSize, L"%.1f Mbps", bitsPerSec / (1000.0 * 1000.0));
-    } else {
-        swprintf_s(buffer, bufferSize, L"%.2f Gbps", bitsPerSec / (1000.0 * 1000.0 * 1000.0));
+    STDMETHODIMP DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode, const DWRITE_GLYPH_RUN* run, const DWRITE_GLYPH_RUN_DESCRIPTION*, IUnknown*) override {
+        return g_canvas->DrawGlyphRun(x, y, mode, run, g_textParams, color, NULL);
     }
-}
+    STDMETHODIMP DrawInlineObject(void* context, FLOAT x, FLOAT y, IDWriteInlineObject* object, BOOL sideways, BOOL rtl, IUnknown* effect) override {
+        return object->Draw(context, this, x, y, sideways, rtl, effect);
+    }
+    STDMETHODIMP DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override { return S_OK; }
+    STDMETHODIMP DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override { return S_OK; }
+    STDMETHODIMP IsPixelSnappingDisabled(void*, BOOL* disabled) override { *disabled = FALSE; return S_OK; }
+    STDMETHODIMP GetCurrentTransform(void*, DWRITE_MATRIX* m) override { *m = {1, 0, 0, 1, 0, 0}; return S_OK; }
+    STDMETHODIMP GetPixelsPerDip(void*, FLOAT* scale) override { *scale = 1.0f; return S_OK; }
 
-ID2D1SolidColorBrush* g_pCardBrush = NULL;      // near-opaque dark background
-ID2D1SolidColorBrush* g_pBorderBrush = NULL;    // subtle outline
-ID2D1SolidColorBrush* g_pTextMutedBrush = NULL; // muted text
-ID2D1SolidColorBrush* g_pTextWhiteBrush = NULL; // white text
-ID2D1SolidColorBrush* g_pTextBlueBrush = NULL;  // blue text (temperature)
-ID2D1LinearGradientBrush* g_pSparkCpuBrush = NULL;
-ID2D1LinearGradientBrush* g_pSparkGpuBrush = NULL;
-ID2D1SolidColorBrush* g_pSparkCpuStroke = NULL;
-ID2D1SolidColorBrush* g_pSparkGpuStroke = NULL;
-ID2D1SolidColorBrush* g_pProgressBgBrush = NULL;
-ID2D1SolidColorBrush* g_pProgressFgBrush = NULL;
-ID2D1SolidColorBrush* g_pUploadBrush = NULL;
-ID2D1SolidColorBrush* g_pDownloadBrush = NULL;
-
-ID2D1SolidColorBrush* g_pTempRedBrush = NULL;
-ID2D1SolidColorBrush* g_pHandleBrush = NULL;
-ID2D1SolidColorBrush* g_pHoverBgBrush = NULL;
-ID2D1SolidColorBrush* g_pFaintGrayBrush = NULL;
-
-ID2D1SolidColorBrush* GetTempSeverityBrush(unsigned int tempC, ID2D1SolidColorBrush* defaultBrush) {
-    if (tempC >= 80) return g_pTempRedBrush;
-    return defaultBrush;
-}
-
-const size_t kHistoryLen = 40;
-
-struct GPUInfo {
-    std::wstring name;
-    LUID luid;
-    SIZE_T dedicatedVRAM;
-    double usage;
-    std::deque<double> history;
-    bool isDedicated;
-    unsigned int temp = 0;
-    unsigned int fan = 0;
-};
-std::vector<GPUInfo> g_gpus;
-GPUInfo* g_pSelectedGpu = nullptr;
-
-double g_cpuUsage = 0.0;
-double g_ramUsage = 0.0;
-double g_ramUsedGB = 0.0;
-double g_ramTotalGB = 0.0;
-double g_diskUsage = 0.0;
-double g_netUp = 0.0; // KB/s
-double g_netDown = 0.0; // KB/s
-std::wstring g_wifiName = L"Unknown";
-
-int g_batteryPercent = -1;
-int g_isCharging = -1;
-int g_acStatus = -1;
-bool g_hasBattery = false;
-
-float g_dpiScale = 1.0f;
-
-std::deque<double> g_cpuHistory;
-
-FILETIME g_prevSysIdle, g_prevSysKernel, g_prevSysUser;
-
-PDH_HQUERY g_pdhQuery = NULL;
-PDH_HCOUNTER g_pdhNetUpCounter = NULL;
-PDH_HCOUNTER g_pdhNetDownCounter = NULL;
-PDH_HCOUNTER g_pdhGpuCounter = NULL;
-bool g_pdhReady = false;
-
-struct LUIDCompare {
-    bool operator()(const LUID& a, const LUID& b) const {
-        if (a.HighPart != b.HighPart) return a.HighPart < b.HighPart;
-        return a.LowPart < b.LowPart;
+    // Lives for the whole program, so it is not reference counted.
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWritePixelSnapping) || riid == __uuidof(IDWriteTextRenderer)) {
+            *out = this;
+            return S_OK;
+        }
+        *out = NULL;
+        return E_NOINTERFACE;
     }
 };
+static TextRenderer g_textRenderer;
 
-std::wstring g_cpuName = L"CPU";
+enum Align { Left, Right };
 
-HRESULT LoadBitmapFromFile(ID2D1RenderTarget* pRenderTarget, IWICImagingFactory* pWICFactory, PCWSTR uri, ID2D1Bitmap** ppBitmap) {
-    IWICBitmapDecoder* pDecoder = NULL;
-    IWICBitmapFrameDecode* pSource = NULL;
-    IWICFormatConverter* pConverter = NULL;
-
-    HRESULT hr = pWICFactory->CreateDecoderFromFilename(uri, NULL, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &pDecoder);
-    if (SUCCEEDED(hr)) hr = pDecoder->GetFrame(0, &pSource);
-    if (SUCCEEDED(hr)) hr = pWICFactory->CreateFormatConverter(&pConverter);
-    if (SUCCEEDED(hr)) hr = pConverter->Initialize(pSource, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0.f, WICBitmapPaletteTypeMedianCut);
-    if (SUCCEEDED(hr)) hr = pRenderTarget->CreateBitmapFromWicBitmap(pConverter, NULL, ppBitmap);
-
-    SafeRelease(&pDecoder);
-    SafeRelease(&pSource);
-    SafeRelease(&pConverter);
-    return hr;
+// Draws one line, vertically centred on cy. Only the Small font shortens long text with "\u2026";
+// numbers are never cut.
+static void Text(const wchar_t* s, Font font, float x, float cy, float width, Colour color, Align align = Left) {
+    const float k = g_dpiScale;
+    IDWriteTextLayout* layout = NULL;
+    if (FAILED(g_pDWriteFactory->CreateTextLayout(s, (UINT32)wcslen(s), g_fonts[font], width * k, 48.0f * k, &layout))) return;
+    layout->SetTextAlignment(align == Left ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_TRAILING);
+    g_shapes->Flush(Gdiplus::FlushIntentionSync); // shapes drawn so far go underneath
+    g_textRenderer.color = RGB(color >> 16 & 255, color >> 8 & 255, color & 255);
+    layout->Draw(NULL, &g_textRenderer, (align == Left ? x : x - width) * k, (cy - 24.0f) * k);
+    layout->Release();
 }
 
-std::wstring GetCPUName() {
-    HKEY hKey;
-    std::wstring cpuName = L"CPU";
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        wchar_t buffer[256];
-        DWORD bufferSize = sizeof(buffer);
-        if (RegQueryValueExW(hKey, L"ProcessorNameString", NULL, NULL, (LPBYTE)buffer, &bufferSize) == ERROR_SUCCESS) {
-            cpuName = buffer;
-            size_t p = cpuName.find(L" w/");
-            if (p != std::wstring::npos) cpuName = cpuName.substr(0, p);
-            else {
-                p = cpuName.find(L" @");
-                if (p != std::wstring::npos) cpuName = cpuName.substr(0, p);
-            }
-        }
-        RegCloseKey(hKey);
+static float TextWidth(const wchar_t* s, Font font) {
+    IDWriteTextLayout* layout = NULL;
+    DWRITE_TEXT_METRICS m = {};
+    if (SUCCEEDED(g_pDWriteFactory->CreateTextLayout(s, (UINT32)wcslen(s), g_fonts[font], 1000.0f, 48.0f, &layout))) {
+        layout->GetMetrics(&m);
+        layout->Release();
     }
-    return cpuName;
+    return m.widthIncludingTrailingWhitespace / g_dpiScale;
 }
 
-void EnumerateGPUs() {
-    IDXGIFactory* pFactory = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory(__uuidof(IDXGIFactory), (void**)&pFactory))) {
-        IDXGIAdapter* pAdapter = nullptr;
-        for (UINT i = 0; pFactory->EnumAdapters(i, &pAdapter) != DXGI_ERROR_NOT_FOUND; ++i) {
-            DXGI_ADAPTER_DESC desc;
-            pAdapter->GetDesc(&desc);
-            
-            bool isDedicated = (wcsstr(desc.Description, L"NVIDIA") != NULL ||
-                                wcsstr(desc.Description, L"GeForce") != NULL ||
-                                wcsstr(desc.Description, L"RTX") != NULL ||
-                                wcsstr(desc.Description, L"5060") != NULL ||
-                                wcsstr(desc.Description, L"RX ") != NULL) &&
-                               (wcsstr(desc.Description, L"780M") == NULL &&
-                                wcsstr(desc.Description, L"Radeon(TM) Graphics") == NULL &&
-                                wcsstr(desc.Description, L"AMD Radeon Graphics") == NULL);
-                               
-            if (wcsstr(desc.Description, L"Basic Render") == NULL) {
-                GPUInfo info;
-                info.name = desc.Description;
-                
-                if (wcsstr(desc.Description, L"Radeon") != NULL || wcsstr(desc.Description, L"780M") != NULL) {
-                    info.name = L"AMD Radeon 780M";
-                } else if (wcsstr(desc.Description, L"NVIDIA") != NULL || wcsstr(desc.Description, L"5060") != NULL) {
-                    info.name = L"NVIDIA 5060";
-                } else {
-                    size_t p = info.name.find(L" Series");
-                    if (p != std::wstring::npos) info.name = info.name.substr(0, p);
-                }
-                
-                info.luid = desc.AdapterLuid;
-                info.dedicatedVRAM = desc.DedicatedVideoMemory;
-                info.usage = 0.0;
-                info.isDedicated = isDedicated;
-                for (int j = 0; j < kHistoryLen; ++j) info.history.push_back(0.0);
-                g_gpus.push_back(info);
-            }
-            pAdapter->Release();
-        }
-        pFactory->Release();
-    }
+static void Line(float x1, float y1, float x2, float y2, Colour color, float width) {
+    Gdiplus::Pen pen(Ink(color), width);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g_shapes->DrawLine(&pen, x1, y1, x2, y2);
 }
 
-void InitPerfCounters() {
-    if (PdhOpenQuery(NULL, 0, &g_pdhQuery) != ERROR_SUCCESS) return;
-    PdhAddEnglishCounter(g_pdhQuery, L"\\Network Interface(*)\\Bytes Sent/sec", 0, &g_pdhNetUpCounter);
-    PdhAddEnglishCounter(g_pdhQuery, L"\\Network Interface(*)\\Bytes Received/sec", 0, &g_pdhNetDownCounter);
-    PdhAddEnglishCounter(g_pdhQuery, L"\\GPU Engine(*)\\Utilization Percentage", 0, &g_pdhGpuCounter);
-    PdhCollectQueryData(g_pdhQuery); // baseline
-    g_pdhReady = true;
+static void Lines(const Gdiplus::PointF* points, int count, Colour color, float width) {
+    Gdiplus::Pen pen(Ink(color), width);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    g_shapes->DrawLines(&pen, points, count);
 }
 
-void ShutdownPerfCounters() {
-    if (g_pdhQuery) {
-        PdhCloseQuery(g_pdhQuery);
-        g_pdhQuery = NULL;
-    }
+static void AddRounded(Gdiplus::GraphicsPath* path, const Rect& r, float radius) {
+    float d = radius * 2.0f;
+    path->AddArc(r.left, r.top, d, d, 180.0f, 90.0f);
+    path->AddArc(r.right - d, r.top, d, d, 270.0f, 90.0f);
+    path->AddArc(r.right - d, r.bottom - d, d, d, 0.0f, 90.0f);
+    path->AddArc(r.left, r.bottom - d, d, d, 90.0f, 90.0f);
+    path->CloseFigure();
 }
 
-void CalculateResourceUsage() {
-    MEMORYSTATUSEX memInfo;
-    memInfo.dwLength = sizeof(MEMORYSTATUSEX);
-    if (GlobalMemoryStatusEx(&memInfo)) {
-        g_ramUsage = (double)memInfo.dwMemoryLoad;
-        g_ramTotalGB = (double)memInfo.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
-        g_ramUsedGB = g_ramTotalGB - ((double)memInfo.ullAvailPhys / (1024.0 * 1024.0 * 1024.0));
+static void FillRounded(const Rect& r, float radius, Colour color) {
+    Gdiplus::GraphicsPath path;
+    AddRounded(&path, r, radius);
+    Gdiplus::SolidBrush brush(Ink(color));
+    g_shapes->FillPath(&brush, &path);
+}
+
+static void DrawRounded(const Rect& r, float radius, Colour color, float width) {
+    Gdiplus::GraphicsPath path;
+    AddRounded(&path, r, radius);
+    Gdiplus::Pen pen(Ink(color), width);
+    g_shapes->DrawPath(&pen, &path);
+}
+
+static void Dot(float cx, float cy, float radius, Colour color) {
+    Gdiplus::SolidBrush brush(Ink(color));
+    g_shapes->FillEllipse(&brush, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
+}
+
+static void Divider(float y) { Line(kPad, y, kModeSize[g_mode].width - kPad, y, kLine, 1.0f); }
+
+static void Bar(float x, float y, float width, float height, Colour color) {
+    FillRounded({x, y, x + width, y + height}, height / 2.0f, color);
+}
+
+// ---------------------------------------------------------------------------
+// Icons, centred on (cx, cy)
+// ---------------------------------------------------------------------------
+
+// The "fan" icon from Bootstrap Icons (MIT License, Copyright (c) The Bootstrap Authors), kept as
+// curves so it is sharp at any size and needs no image file or SVG library.
+static void FanIcon(float cx, float cy) {
+    // Six blades around the hub at (0, 0): a start point each, then three points per curve.
+    static const Gdiplus::PointF points[] = {
+        {2.0f, -5.0f}, {2.0f, -3.69f}, {1.7f, -2.49f}, {1.2f, -1.6f}, {0.78f, -1.92f}, {0.24f, -2.06f}, {-0.28f, -1.98f}, {-0.56f, -2.96f}, {-1.19f,
+        -4.02f}, {-2.12f, -4.95f}, {-2.28f, -5.11f}, {-2.44f, -5.26f}, {-2.61f, -5.4f}, {-1.8f, -5.8f}, {-0.9f, -6.0f}, {0.0f, -6.0f}, {0.69f, -6.0f},
+        {1.36f, -5.88f}, {1.97f, -5.67f}, {1.99f, -5.45f}, {2.0f, -5.23f}, {2.0f, -5.0f},
+        {2.0f, 0.0f}, {2.0f, 0.07f}, {2.0f, 0.15f}, {1.99f, 0.22f}, {3.01f, 0.2f}, {4.19f, -0.14f}, {5.32f, -0.79f}, {5.51f, -0.9f}, {5.7f, -1.02f},
+        {5.89f, -1.15f}, {5.58f, -2.71f}, {4.68f, -4.08f}, {3.36f, -4.97f}, {3.32f, -4.76f}, {3.27f, -4.54f}, {3.21f, -4.33f}, {2.87f, -3.06f},
+        {2.27f, -1.99f}, {1.56f, -1.25f}, {1.83f, -0.91f}, {2.0f, -0.47f}, {2.0f, 0.0f},
+        {1.86f, 0.73f}, {1.67f, 1.23f}, {1.28f, 1.63f}, {0.79f, 1.84f}, {1.32f, 2.71f}, {2.2f, 3.56f}, {3.33f, 4.21f}, {3.53f, 4.33f}, {3.73f, 4.44f},
+        {3.93f, 4.53f}, {5.14f, 3.49f}, {5.87f, 2.01f}, {5.99f, 0.42f}, {5.78f, 0.49f}, {5.57f, 0.56f}, {5.35f, 0.62f}, {4.08f, 0.96f}, {2.85f,
+        0.97f}, {1.86f, 0.73f},
+        {0.0f, 2.0f}, {-0.45f, 2.0f}, {-0.87f, 1.85f}, {-1.2f, 1.6f}, {-1.69f, 2.49f}, {-2.0f, 3.68f}, {-2.0f, 4.99f}, {-2.0f, 5.22f}, {-1.99f,
+        5.45f}, {-1.97f, 5.67f}, {-1.34f, 5.89f}, {-0.67f, 6.0f}, {0.0f, 6.0f}, {0.94f, 6.0f}, {1.83f, 5.78f}, {2.62f, 5.4f}, {2.45f, 5.25f}, {2.29f,
+        5.1f}, {2.13f, 4.94f}, {1.2f, 4.01f}, {0.57f, 2.96f}, {0.29f, 1.98f}, {0.2f, 1.99f}, {0.1f, 2.0f}, {0.0f, 2.0f},
+        {-2.0f, 0.0f}, {-2.0f, -0.08f}, {-2.0f, -0.16f}, {-1.99f, -0.24f}, {-3.01f, -0.22f}, {-4.19f, 0.11f}, {-5.33f, 0.77f}, {-5.52f, 0.88f},
+        {-5.71f, 1.0f}, {-5.89f, 1.13f}, {-5.6f, 2.69f}, {-4.69f, 4.07f}, {-3.37f, 4.97f}, {-3.33f, 4.75f}, {-3.28f, 4.53f}, {-3.22f, 4.31f}, {-2.88f,
+        3.05f}, {-2.28f, 1.97f}, {-1.57f, 1.24f}, {-1.85f, 0.89f}, {-2.0f, 0.45f}, {-2.0f, 0.0f},
+        {-5.35f, -0.63f}, {-4.08f, -0.97f}, {-2.85f, -0.99f}, {-1.86f, -0.74f}, {-1.66f, -1.23f}, {-1.28f, -1.63f}, {-0.79f, -1.84f}, {-1.31f,
+        -2.71f}, {-2.19f, -3.57f}, {-3.33f, -4.23f}, {-3.52f, -4.34f}, {-3.72f, -4.44f}, {-3.92f, -4.54f}, {-5.13f, -3.5f}, {-5.87f, -2.02f}, {-5.98f,
+        -0.43f}, {-5.78f, -0.51f}, {-5.57f, -0.57f}, {-5.35f, -0.63f},
+    };
+    static const int counts[] = {22, 22, 19, 25, 22, 19};
+    const float scale = 0.875f; // 14 pixels across
+    Gdiplus::GraphicsPath path;
+    const Gdiplus::PointF* blade = points;
+    for (int count : counts) {
+        path.StartFigure();
+        path.AddBeziers(blade, count);
+        path.CloseFigure();
+        blade += count;
     }
+    Gdiplus::SolidBrush brush(Ink(kMuted));
+    Gdiplus::Pen ring(Ink(kMuted), 1.0f);
+    Gdiplus::GraphicsState saved = g_shapes->Save();
+    g_shapes->TranslateTransform(cx, cy);
+    g_shapes->ScaleTransform(scale, scale);
+    g_shapes->FillPath(&brush, &path);
+    g_shapes->FillEllipse(&brush, -1.0f, -1.0f, 2.0f, 2.0f);
+    g_shapes->DrawEllipse(&ring, -7.5f, -7.5f, 15.0f, 15.0f);
+    g_shapes->Restore(saved);
+}
 
-    FILETIME sysIdle, sysKernel, sysUser;
-    if (GetSystemTimes(&sysIdle, &sysKernel, &sysUser)) {
-        ULARGE_INTEGER uSysIdle, uSysKernel, uSysUser;
-        uSysIdle.LowPart = sysIdle.dwLowDateTime; uSysIdle.HighPart = sysIdle.dwHighDateTime;
-        uSysKernel.LowPart = sysKernel.dwLowDateTime; uSysKernel.HighPart = sysKernel.dwHighDateTime;
-        uSysUser.LowPart = sysUser.dwLowDateTime; uSysUser.HighPart = sysUser.dwHighDateTime;
+static void ArrowIcon(float cx, float cy, bool down) {
+    float tip = down ? cy + 4.0f : cy - 4.0f;
+    float back = down ? tip - 3.5f : tip + 3.5f;
+    const Gdiplus::PointF head[] = {{cx - 3.5f, back}, {cx, tip}, {cx + 3.5f, back}};
+    Line(cx, cy - 4.0f, cx, cy + 4.0f, kMuted, 1.4f);
+    Lines(head, 3, kMuted, 1.4f);
+}
 
-        ULARGE_INTEGER uPrevSysIdle, uPrevSysKernel, uPrevSysUser;
-        uPrevSysIdle.LowPart = g_prevSysIdle.dwLowDateTime; uPrevSysIdle.HighPart = g_prevSysIdle.dwHighDateTime;
-        uPrevSysKernel.LowPart = g_prevSysKernel.dwLowDateTime; uPrevSysKernel.HighPart = g_prevSysKernel.dwHighDateTime;
-        uPrevSysUser.LowPart = g_prevSysUser.dwLowDateTime; uPrevSysUser.HighPart = g_prevSysUser.dwHighDateTime;
+static void WarningIcon(float cx, float cy) {
+    Line(cx, cy - 4.5f, cx + 5.0f, cy + 4.0f, kOnHot, 1.4f);
+    Line(cx + 5.0f, cy + 4.0f, cx - 5.0f, cy + 4.0f, kOnHot, 1.4f);
+    Line(cx - 5.0f, cy + 4.0f, cx, cy - 4.5f, kOnHot, 1.4f);
+    Line(cx, cy - 1.2f, cx, cy + 0.8f, kOnHot, 1.3f);
+    Line(cx, cy + 2.4f, cx, cy + 2.5f, kOnHot, 1.3f);
+}
 
-        ULONGLONG sysIdleDiff = uSysIdle.QuadPart - uPrevSysIdle.QuadPart;
-        ULONGLONG sysKernelDiff = uSysKernel.QuadPart - uPrevSysKernel.QuadPart;
-        ULONGLONG sysUserDiff = uSysUser.QuadPart - uPrevSysUser.QuadPart;
-        ULONGLONG sysTotal = sysKernelDiff + sysUserDiff;
-
-        if (sysTotal > 0) {
-            g_cpuUsage = (double)(sysTotal - sysIdleDiff) * 100.0 / sysTotal;
-        }
-
-        g_prevSysIdle = sysIdle;
-        g_prevSysKernel = sysKernel;
-        g_prevSysUser = sysUser;
-    }
-    
-    g_wifiName = GetWifiSSID();
-
-    SYSTEM_POWER_STATUS powerStatus;
-    if (GetSystemPowerStatus(&powerStatus)) {
-        g_hasBattery = (powerStatus.BatteryFlag != 128 && powerStatus.BatteryFlag != 255);
-        if (g_hasBattery) {
-            g_batteryPercent = powerStatus.BatteryLifePercent;
-            if (g_batteryPercent > 100) g_batteryPercent = 100;
-            g_isCharging = (powerStatus.BatteryFlag & 8) != 0;
-            g_acStatus = powerStatus.ACLineStatus; // 0 = offline, 1 = online
-        } else {
-            g_batteryPercent = -1;
-            g_isCharging = -1;
-            g_acStatus = -1;
-        }
-    }
-
-    if (g_pdhReady && PdhCollectQueryData(g_pdhQuery) == ERROR_SUCCESS) {
-        if (g_pdhNetUpCounter) {
-            DWORD bufSize = 0, itemCount = 0;
-            PdhGetFormattedCounterArray(g_pdhNetUpCounter, PDH_FMT_DOUBLE, &bufSize, &itemCount, NULL);
-            if (bufSize > 0) {
-                PDH_FMT_COUNTERVALUE_ITEM* items = (PDH_FMT_COUNTERVALUE_ITEM*)malloc(bufSize);
-                if (items && PdhGetFormattedCounterArray(g_pdhNetUpCounter, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS) {
-                    double total = 0.0;
-                    for (DWORD i = 0; i < itemCount; i++)
-                        if (items[i].FmtValue.CStatus == ERROR_SUCCESS) total += items[i].FmtValue.doubleValue;
-                    g_netUp = total;
-                }
-                if (items) free(items);
-            }
-        }
-        
-        if (g_pdhNetDownCounter) {
-            DWORD bufSize = 0, itemCount = 0;
-            PdhGetFormattedCounterArray(g_pdhNetDownCounter, PDH_FMT_DOUBLE, &bufSize, &itemCount, NULL);
-            if (bufSize > 0) {
-                PDH_FMT_COUNTERVALUE_ITEM* items = (PDH_FMT_COUNTERVALUE_ITEM*)malloc(bufSize);
-                if (items && PdhGetFormattedCounterArray(g_pdhNetDownCounter, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS) {
-                    double total = 0.0;
-                    for (DWORD i = 0; i < itemCount; i++)
-                        if (items[i].FmtValue.CStatus == ERROR_SUCCESS) total += items[i].FmtValue.doubleValue;
-                    g_netDown = total;
-                }
-                if (items) free(items);
-            }
-        }
-
-        if (g_pdhGpuCounter) {
-            DWORD bufSize = 0, itemCount = 0;
-            PdhGetFormattedCounterArray(g_pdhGpuCounter, PDH_FMT_DOUBLE, &bufSize, &itemCount, NULL);
-            if (bufSize > 0) {
-                PDH_FMT_COUNTERVALUE_ITEM* items = (PDH_FMT_COUNTERVALUE_ITEM*)malloc(bufSize);
-                if (items && PdhGetFormattedCounterArray(g_pdhGpuCounter, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS) {
-                    std::map<LUID, double, LUIDCompare> luidUsage;
-                    for (DWORD i = 0; i < itemCount; i++) {
-                        if (items[i].FmtValue.CStatus == ERROR_SUCCESS && items[i].FmtValue.doubleValue > 0) {
-                            std::wstring name = items[i].szName;
-                            // Only sum engtype_3D
-                            if (name.find(L"engtype_3D") != std::wstring::npos) {
-                                size_t luidPos = name.find(L"luid_0x");
-                                if (luidPos != std::wstring::npos) {
-                                    size_t highStart = luidPos + 7;
-                                    size_t sep = name.find(L"_", highStart);
-                                    if (sep != std::wstring::npos && name.substr(sep, 3) == L"_0x") {
-                                        size_t lowStart = sep + 3;
-                                        size_t end = name.find(L"_", lowStart);
-                                        if (end != std::wstring::npos) {
-                                            std::wstring highStr = name.substr(highStart, sep - highStart);
-                                            std::wstring lowStr = name.substr(lowStart, end - lowStart);
-                                            LUID luid;
-                                            luid.HighPart = wcstoul(highStr.c_str(), nullptr, 16);
-                                            luid.LowPart = wcstoul(lowStr.c_str(), nullptr, 16);
-                                            luidUsage[luid] += items[i].FmtValue.doubleValue;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for (auto& gpu : g_gpus) {
-                        double usage = luidUsage[gpu.luid];
-                        if (usage > 100.0) usage = 100.0;
-                        gpu.usage = usage;
-                        gpu.history.push_back(gpu.usage);
-                        while (gpu.history.size() > kHistoryLen) gpu.history.pop_front();
-                    }
-                }
-                if (items) free(items);
-            }
-        }
-    }
-
-    g_cpuHistory.push_back(g_cpuUsage);
-    while (g_cpuHistory.size() > kHistoryLen) g_cpuHistory.pop_front();
-
-    // Select active GPU
-    GPUInfo* dedicatedGpu = nullptr;
-    GPUInfo* integratedGpu = nullptr;
-    for(auto& gpu : g_gpus) {
-        if (gpu.isDedicated) dedicatedGpu = &gpu;
-        else integratedGpu = &gpu;
-    }
-    
-    if (dedicatedGpu && (dedicatedGpu->usage > 0.0 || dedicatedGpu->temp > 0)) g_pSelectedGpu = dedicatedGpu;
-    else if (integratedGpu) g_pSelectedGpu = integratedGpu;
-    else if (dedicatedGpu) g_pSelectedGpu = dedicatedGpu;
-
-    if (g_pSelectedGpu) {
-        if (g_pSelectedGpu->isDedicated && g_nvmlDevice && pnvmlDeviceGetTemperature) {
-            unsigned int temp = 0;
-            if (pnvmlDeviceGetTemperature(g_nvmlDevice, 0, &temp) == NVML_SUCCESS) {
-                g_pSelectedGpu->temp = temp;
-            } else {
-                g_pSelectedGpu->temp = 0;
-            }
-            unsigned int fan = 0;
-            if (pnvmlDeviceGetFanSpeed && pnvmlDeviceGetFanSpeed(g_nvmlDevice, &fan) == NVML_SUCCESS) {
-                g_pSelectedGpu->fan = fan;
-            } else {
-                g_pSelectedGpu->fan = 0;
-            }
-        }
-        
-        int targetAdapter = g_pSelectedGpu->isDedicated ? 0 : (g_amdAdapterIndex >= 0 ? g_amdAdapterIndex : 0);
-        if ((g_pSelectedGpu->temp == 0 || !g_pSelectedGpu->isDedicated) && g_adlContext) {
-            int temp = 0;
-            if (pADL2_OverdriveN_Temperature_Get && pADL2_OverdriveN_Temperature_Get(g_adlContext, targetAdapter, 1, &temp) == 0 && temp > 0) {
-                g_pSelectedGpu->temp = temp / 1000;
-            } else if (pADL2_Overdrive6_Temperature_Get && pADL2_Overdrive6_Temperature_Get(g_adlContext, targetAdapter, &temp) == 0 && temp > 0) {
-                g_pSelectedGpu->temp = temp / 1000;
-            } else if (g_pSelectedGpu->isDedicated) {
-                g_pSelectedGpu->temp = 0;
-            }
-            if (pADL2_OverdriveN_FanControl_Get) {
-                ADLODNFanControl f = {0};
-                if (pADL2_OverdriveN_FanControl_Get(g_adlContext, targetAdapter, &f) == 0) {
-                    g_pSelectedGpu->fan = f.iCurrentFanSpeed;
-                } else if (g_pSelectedGpu->isDedicated) {
-                    g_pSelectedGpu->fan = 0;
-                }
-            }
-        }
-    }
-
-    if (g_pSvc) {
-        IEnumWbemClassObject* pEnumerator = NULL;
-        BSTR queryLang = SysAllocString(L"WQL");
-        BSTR query = SysAllocString(L"SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
-        if (SUCCEEDED(g_pSvc->ExecQuery(queryLang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &pEnumerator))) {
-            IWbemClassObject *pclsObj = NULL;
-            ULONG uReturn = 0;
-            if (pEnumerator && SUCCEEDED(pEnumerator->Next(WBEM_INFINITE, 1, &pclsObj, &uReturn)) && uReturn > 0) {
-                VARIANT vtProp;
-                if (SUCCEEDED(pclsObj->Get(L"CurrentTemperature", 0, &vtProp, 0, 0))) {
-                    if (vtProp.vt == VT_I4) {
-                        g_cpuTemp = (vtProp.lVal - 2732) / 10;
-                    }
-                    VariantClear(&vtProp);
-                }
-                pclsObj->Release();
-            }
-            pEnumerator->Release();
-        }
-        SysFreeString(queryLang);
-        SysFreeString(query);
-
-        if (g_lenovoWmiPath.empty()) {
-            InitLenovoWMI();
-        }
-        if (g_lenovoFanMethodPath.empty()) {
-            InitLenovoFanMethodWMI();
-        }
-
-        // CPU Temperature: query dynamic WMI sensor (0x05040000) or LenovoFanMethod live sensor (SensorID 3, 4, 0)
-        unsigned long cpuTemp = GetLenovoFeatureValue(0x05040000);
-        if (cpuTemp == 0) cpuTemp = GetLenovoFanMethodTemperature(3);
-        if (cpuTemp == 0) cpuTemp = GetLenovoFanMethodTemperature(4);
-        if (cpuTemp == 0) cpuTemp = GetLenovoFanMethodTemperature(0);
-        if (cpuTemp == 0) cpuTemp = GetLenovoFeatureValue(0x01060000);
-        if (cpuTemp > 0 && cpuTemp < 120) g_cpuTemp = cpuTemp;
-
-        // CPU & GPU Fan Speed via Lenovo WMI (0x04030001 & 0x04030002)
-        unsigned long cpuFan = GetLenovoFeatureValue(0x04030001);
-        if (cpuFan == 0) cpuFan = GetLenovoFanMethodSpeed(0);
-        if (cpuFan > 0) g_cpuFan = cpuFan;
-        
-        if (g_pSelectedGpu) {
-            unsigned long gpuTemp = GetLenovoFeatureValue(0x05050000);
-            if (gpuTemp == 0) gpuTemp = GetLenovoFanMethodTemperature(4);
-            if (gpuTemp == 0) gpuTemp = GetLenovoFanMethodTemperature(5);
-            if (gpuTemp == 0) gpuTemp = GetLenovoFanMethodTemperature(1);
-            
-            if (gpuTemp > 0 && gpuTemp < 120) {
-                g_pSelectedGpu->temp = gpuTemp;
-            } else if (!g_pSelectedGpu->isDedicated && g_pSelectedGpu->temp == 0 && g_cpuTemp > 0) {
-                g_pSelectedGpu->temp = g_cpuTemp;
-            }
-
-            unsigned long gpuFan = GetLenovoFeatureValue(0x04030002);
-            if (gpuFan == 0) gpuFan = GetLenovoFanMethodSpeed(1);
-            if (gpuFan > 0) g_pSelectedGpu->fan = gpuFan;
-        }
+static void BatteryIcon(float cx, float cy, Colour color) {
+    DrawRounded({cx - 8.0f, cy - 4.5f, cx + 6.0f, cy + 4.5f}, 2.0f, color, 1.3f);
+    Line(cx + 8.0f, cy - 1.3f, cx + 8.0f, cy + 1.3f, color, 1.3f);
+    if (g_data.power == Power::OnBattery) {
+        float width = std::max(1.0f, 10.0f * g_data.batteryPercent / 100.0f);
+        Gdiplus::SolidBrush brush(Ink(color));
+        g_shapes->FillRectangle(&brush, cx - 6.0f, cy - 2.5f, width, 5.0f);
+    } else { // a bolt means mains power
+        const Gdiplus::PointF bolt[] = {{cx + 0.2f, cy - 2.6f}, {cx - 2.6f, cy + 0.4f}, {cx + 0.8f, cy - 0.2f}, {cx - 1.8f, cy + 2.6f}};
+        Lines(bolt, 4, color, 1.2f);
     }
 }
 
-HRESULT CreateDeviceResources() {
-    HRESULT hr = S_OK;
-    if (!g_pRenderTarget) {
-        RECT rc;
-        GetClientRect(g_hwnd, &rc);
-        D2D1_SIZE_U size = D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top);
+// Shows the shape of the layout the button switches to.
+static void ModeIcon(float cx, float cy, Mode next, Colour color) {
+    float w = next == Slim ? 14.0f : 11.0f;
+    float h = next == Expanded ? 12.0f : next == Compact ? 7.0f : 4.0f;
+    DrawRounded({cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2}, 1.5f, color, 1.4f);
+}
 
-        hr = g_pD2DFactory->CreateHwndRenderTarget(
-            D2D1::RenderTargetProperties(
-                D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
-            ),
-            D2D1::HwndRenderTargetProperties(g_hwnd, size),
-            &g_pRenderTarget
-        );
+// ---------------------------------------------------------------------------
+// Widget parts
+// ---------------------------------------------------------------------------
 
-        if (SUCCEEDED(hr)) {
-            g_pRenderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            g_pRenderTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        }
+static Mode NextMode() { return (Mode)((g_mode + 1) % ModeCount); }
 
-        // Dark aesthetic from image
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.65f), &g_pCardBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f), &g_pBorderBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.6f, 0.6f, 0.65f, 1.0f), &g_pTextMutedBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.95f, 0.95f, 1.0f), &g_pTextWhiteBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.4f, 0.7f, 1.0f, 1.0f), &g_pTextBlueBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.4f, 0.7f, 1.0f, 1.0f), &g_pSparkCpuStroke);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.6f, 0.4f, 1.0f, 1.0f), &g_pSparkGpuStroke);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.1f), &g_pProgressBgBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.3f, 0.8f, 0.7f, 1.0f), &g_pProgressFgBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.3f, 0.8f, 0.7f, 1.0f), &g_pDownloadBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.4f, 0.4f, 1.0f), &g_pUploadBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.9f, 0.3f, 0.3f, 1.0f), &g_pTempRedBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(0.8f, 0.8f, 0.8f, 1.0f), &g_pHandleBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f), &g_pHoverBgBrush);
-        if (SUCCEEDED(hr))
-            hr = g_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f), &g_pFaintGrayBrush);
+// Middle of the row that holds the buttons, network and battery. In slim it is the only row.
+static float StripY() { return g_stripBottom ? kModeSize[g_mode].height - kStripCentre : kStripCentre; }
 
-        if (SUCCEEDED(hr) && g_pWICFactory) {
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/cpu.png", &g_pCpuLogo);
-            if (!g_pCpuLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"cpu.png", &g_pCpuLogo);
+// The close button is on the outside, the layout button next to it.
+static Rect ButtonRect(int fromEdge) {
+    float offset = kButtonMargin + fromEdge * (kButton + kButtonGap);
+    float left = g_buttonsLeft ? offset : kModeSize[g_mode].width - offset - kButton;
+    return {left, StripY() - kButton / 2, left + kButton, StripY() + kButton / 2};
+}
+static Rect CloseRect() { return ButtonRect(0); }
+static Rect ModeRect() { return ButtonRect(1); }
 
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/gpu.png", &g_pGpuLogo);
-            if (!g_pGpuLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"gpu.png", &g_pGpuLogo);
+static float SlimLeft() { return kSlimPad + (g_buttonsLeft ? kButtonsWidth - 4.0f : 0.0f); }
 
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/ram.png", &g_pRamLogo);
-            if (!g_pRamLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"ram.png", &g_pRamLogo);
+static float BatteryRight() {
+    if (!g_buttonsLeft) return ModeRect().left - 6.0f;
+    return kModeSize[g_mode].width - (g_mode == Slim ? kSlimPad : kPad);
+}
+static Rect BatteryRect() { return {BatteryRight() - 54.0f, StripY() - 11.0f, BatteryRight(), StripY() + 11.0f}; }
 
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/network.png", &g_pNetworkLogo);
-            if (!g_pNetworkLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"network.png", &g_pNetworkLogo);
-            
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/battery-charging.png", &g_pBatteryChargingLogo);
-            if (!g_pBatteryChargingLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"battery-charging.png", &g_pBatteryChargingLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/battery-empty.png", &g_pBatteryEmptyLogo);
-            if (!g_pBatteryEmptyLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"battery-empty.png", &g_pBatteryEmptyLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/battery-full.png", &g_pBatteryFullLogo);
-            if (!g_pBatteryFullLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"battery-full.png", &g_pBatteryFullLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/battery-half.png", &g_pBatteryHalfLogo);
-            if (!g_pBatteryHalfLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"battery-half.png", &g_pBatteryHalfLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/battery-one-quarter.png", &g_pBatteryOneQuarterLogo);
-            if (!g_pBatteryOneQuarterLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"battery-one-quarter.png", &g_pBatteryOneQuarterLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/battery-three-quarters.png", &g_pBatteryThreeQuartersLogo);
-            if (!g_pBatteryThreeQuartersLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"battery-three-quarters.png", &g_pBatteryThreeQuartersLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/smart-charged.png", &g_pSmartChargedLogo);
-            if (!g_pSmartChargedLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"smart-charged.png", &g_pSmartChargedLogo);
-            
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/cloud-download.png", &g_pDownloadLogo);
-            if (!g_pDownloadLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"cloud-download.png", &g_pDownloadLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/cloud-upload.png", &g_pUploadLogo);
-            if (!g_pUploadLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"cloud-upload.png", &g_pUploadLogo);
-            LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"assets/expand.png", &g_pExpandLogo);
-            if (!g_pExpandLogo) LoadBitmapFromFile(g_pRenderTarget, g_pWICFactory, L"expand.png", &g_pExpandLogo);
-        }
+// Shows the network (memory in compact), or a short explanation of whatever the mouse is over.
+static Rect InfoRect() {
+    float left = g_mode == Slim ? SlimLeft() + 429.0f : g_buttonsLeft ? kButtonsWidth + 8.0f : kPad;
+    return {left, StripY() - 11.0f, left + 120.0f, StripY() + 11.0f};
+}
 
-        if (SUCCEEDED(hr)) {
-            ID2D1GradientStopCollection* pStops = NULL;
-            D2D1_GRADIENT_STOP stops[2];
-            stops[0].position = 0.0f;
-            stops[0].color = D2D1::ColorF(0.4f, 0.7f, 1.0f, 0.4f);
-            stops[1].position = 1.0f;
-            stops[1].color = D2D1::ColorF(0.4f, 0.7f, 1.0f, 0.0f);
-            hr = g_pRenderTarget->CreateGradientStopCollection(stops, 2, &pStops);
-            if (SUCCEEDED(hr)) {
-                hr = g_pRenderTarget->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 50)),
-                    pStops, &g_pSparkCpuBrush
-                );
-                pStops->Release();
-            }
-        }
+static void FormatReading(wchar_t (&out)[16], int value, const wchar_t* suffix) {
+    if (value == kNoReading) wcscpy(out, L"--");
+    else swprintf(out, 16, L"%d%ls", value, suffix);
+}
 
-        if (SUCCEEDED(hr)) {
-            ID2D1GradientStopCollection* pStops = NULL;
-            D2D1_GRADIENT_STOP stops[2];
-            stops[0].position = 0.0f;
-            stops[0].color = D2D1::ColorF(0.6f, 0.4f, 1.0f, 0.4f);
-            stops[1].position = 1.0f;
-            stops[1].color = D2D1::ColorF(0.6f, 0.4f, 1.0f, 0.0f);
-            hr = g_pRenderTarget->CreateGradientStopCollection(stops, 2, &pStops);
-            if (SUCCEEDED(hr)) {
-                hr = g_pRenderTarget->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 50)),
-                    pStops, &g_pSparkGpuBrush
-                );
-                pStops->Release();
-            }
-        }
+static void FormatRpm(wchar_t (&out)[16], int rpm) {
+    if (rpm >= 1000) swprintf(out, 16, L"%d,%03d", rpm / 1000, rpm % 1000);
+    else FormatReading(out, rpm, L"");
+}
+
+static void Temperature(int temp, float right, float cy) {
+    wchar_t s[16];
+    FormatReading(s, temp, L"\u00B0");
+    bool hot = temp >= kHotTemp;
+    if (hot) {
+        // Slim has no room for the icon. The filled label still stands out without relying on color.
+        bool icon = g_mode != Slim;
+        float left = right - TextWidth(s, TempBold) - (icon ? 21.0f : 4.0f);
+        FillRounded({left, cy - 9.5f, right + 4.0f, cy + 9.5f}, 5.0f, kHot);
+        if (icon) WarningIcon(left + 11.0f, cy);
     }
-    return hr;
+    Text(s, TempBold, right, cy, 60.0f, hot ? kOnHot : kText, Right);
 }
 
-void DiscardDeviceResources() {
-    SafeRelease(&g_pRenderTarget);
-    SafeRelease(&g_pCardBrush);
-    SafeRelease(&g_pBorderBrush);
-    SafeRelease(&g_pTextMutedBrush);
-    SafeRelease(&g_pTextWhiteBrush);
-    SafeRelease(&g_pTextBlueBrush);
-    SafeRelease(&g_pSparkCpuStroke);
-    SafeRelease(&g_pSparkGpuStroke);
-    SafeRelease(&g_pSparkCpuBrush);
-    SafeRelease(&g_pSparkGpuBrush);
-    SafeRelease(&g_pProgressBgBrush);
-    SafeRelease(&g_pProgressFgBrush);
-    SafeRelease(&g_pDownloadBrush);
-    SafeRelease(&g_pUploadBrush);
-    SafeRelease(&g_pTempRedBrush);
-    SafeRelease(&g_pHandleBrush);
-    SafeRelease(&g_pHoverBgBrush);
-    SafeRelease(&g_pFaintGrayBrush);
-    SafeRelease(&g_pCpuLogo);
-    SafeRelease(&g_pGpuLogo);
-    SafeRelease(&g_pRamLogo);
-    SafeRelease(&g_pNetworkLogo);
-    SafeRelease(&g_pBatteryChargingLogo);
-    SafeRelease(&g_pBatteryEmptyLogo);
-    SafeRelease(&g_pBatteryFullLogo);
-    SafeRelease(&g_pBatteryHalfLogo);
-    SafeRelease(&g_pBatteryOneQuarterLogo);
-    SafeRelease(&g_pBatteryThreeQuartersLogo);
-    SafeRelease(&g_pSmartChargedLogo);
-    SafeRelease(&g_pDownloadLogo);
-    SafeRelease(&g_pUploadLogo);
-    SafeRelease(&g_pExpandLogo);
+static void Fan(int rpm, float right, float cy) {
+    wchar_t s[16];
+    FormatRpm(s, rpm);
+    FanIcon(right - 41.0f, cy);
+    Text(s, SmallBold, right, cy, 36.0f, kText, Right);
 }
 
-void DrawSparkline(D2D1_RECT_F area, const std::deque<double>& history, ID2D1LinearGradientBrush* fill, ID2D1SolidColorBrush* stroke) {
-    if (history.size() < 2) return;
-
-    double minV = 0.0, maxV = 100.0;
-    float w = area.right - area.left;
-    float h = area.bottom - area.top;
-    size_t n = history.size();
-
-    ID2D1PathGeometry* pFillGeom = NULL;
-    ID2D1PathGeometry* pLineGeom = NULL;
-    g_pD2DFactory->CreatePathGeometry(&pFillGeom);
-    g_pD2DFactory->CreatePathGeometry(&pLineGeom);
-
-    if (pFillGeom && pLineGeom) {
-        ID2D1GeometrySink* fillSink = NULL;
-        ID2D1GeometrySink* lineSink = NULL;
-        pFillGeom->Open(&fillSink);
-        pLineGeom->Open(&lineSink);
-
-        auto pointAt = [&](size_t i) -> D2D1_POINT_2F {
-            float x = area.left + (float)i / (float)(n - 1) * w;
-            double v = history[i];
-            float t = (float)((v - minV) / (maxV - minV));
-            if (t < 0.0f) t = 0.0f;
-            if (t > 1.0f) t = 1.0f;
-            float y = area.bottom - t * h;
-            return D2D1::Point2F(x, y);
-        };
-
-        D2D1_POINT_2F first = pointAt(0);
-        fillSink->BeginFigure(D2D1::Point2F(first.x, area.bottom), D2D1_FIGURE_BEGIN_FILLED);
-        fillSink->AddLine(first);
-        lineSink->BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
-
-        for (size_t i = 1; i < n; i++) {
-            D2D1_POINT_2F p = pointAt(i);
-            fillSink->AddLine(p);
-            lineSink->AddLine(p);
-        }
-        D2D1_POINT_2F last = pointAt(n - 1);
-        fillSink->AddLine(D2D1::Point2F(last.x, area.bottom));
-        fillSink->EndFigure(D2D1_FIGURE_END_CLOSED);
-        lineSink->EndFigure(D2D1_FIGURE_END_OPEN);
-
-        fillSink->Close();
-        lineSink->Close();
-        fillSink->Release();
-        lineSink->Release();
-
-        fill->SetStartPoint(D2D1::Point2F(0, area.top));
-        fill->SetEndPoint(D2D1::Point2F(0, area.bottom));
-
-        g_pRenderTarget->FillGeometry(pFillGeom, fill);
-        g_pRenderTarget->DrawGeometry(pLineGeom, stroke, 2.0f);
+static void Graph(const float (&history)[kHistoryLen], float x, float y, float width, float height) {
+    Line(x, y + height, x + width, y + height, kLine, 1.0f);
+    Gdiplus::PointF points[kHistoryLen + 2];
+    for (int i = 0; i < kHistoryLen; ++i) {
+        float v = std::min(100.0f, std::max(0.0f, history[i]));
+        points[i] = {x + (width - 3.0f) * i / (kHistoryLen - 1), y + height - 1.0f - (height - 3.0f) * v / 100.0f};
     }
-    SafeRelease(&pFillGeom);
-    SafeRelease(&pLineGeom);
+    const Gdiplus::PointF now = points[kHistoryLen - 1];
+    points[kHistoryLen] = {now.X, y + height};
+    points[kHistoryLen + 1] = {x, y + height};
+    Gdiplus::SolidBrush fill(Ink(kAccent, 36));
+    g_shapes->FillPolygon(&fill, points, kHistoryLen + 2);
+    Lines(points, kHistoryLen, kAccent, 1.6f);
+    Dot(now.X, now.Y, 2.3f, kAccent);
 }
 
-void DrawBlock(float yOffset, const wchar_t* title, const wchar_t* titleVal, const wchar_t* temp, 
-               double usage, const wchar_t* rpm, const std::deque<double>& history, 
-               ID2D1LinearGradientBrush* fill, ID2D1SolidColorBrush* stroke, ID2D1Bitmap* logo,
-               ID2D1SolidColorBrush* tempBrush) {
-                   
-    D2D1_SIZE_F rtSize = g_pRenderTarget->GetSize();
-    const float MARGIN_X = 20.0f;
-    float innerW = rtSize.width - MARGIN_X * 2.0f;
+static void Network(float x, float cy) {
+    wchar_t down[16], up[16];
+    // Three digits are enough to read at a glance, and keep the row short.
+    auto format = [](wchar_t (&out)[16], double mbps) { swprintf(out, 16, mbps < 99.95 ? L"%.1f" : L"%.0f", mbps); };
+    format(down, g_data.netDownMbps);
+    format(up, g_data.netUpMbps);
+    ArrowIcon(x + 5.0f, cy, true);
+    Text(down, SmallBold, x + 13.0f, cy, 34.0f, kText);
+    ArrowIcon(x + 52.0f, cy, false);
+    Text(up, SmallBold, x + 60.0f, cy, 34.0f, kText);
+    Text(L"Mbps", Small, x + 91.0f, cy, 34.0f, kMuted);
+}
 
-    float blockHeight = (g_isCompactMode && !g_isAnimating) ? 35.0f : 110.0f;
-    // Background panel for block
-    D2D1_ROUNDED_RECT block = D2D1::RoundedRect(
-        D2D1::RectF(MARGIN_X - 10, yOffset - 10, MARGIN_X + innerW + 10, yOffset + blockHeight), 10.0f, 10.0f
-    );
+static void Strip() {
+    float cy = StripY();
+    Rect info = InfoRect();
+    wchar_t text[96] = L"";
+    if (g_hover == HoverMode) swprintf(text, 96, L"Switch to %ls", kModeName[NextMode()]);
+    else if (g_hover == HoverClose) wcscpy(text, L"Close widget");
+    else if (g_hover == HoverNetwork) wcscpy(text, g_data.wifiName);
+    else if (g_hover == HoverBattery) {
+        wcscpy(text, g_data.power == Power::Charging ? L"Charging"
+                   : g_data.power == Power::SmartCharged ? L"Smart charged"
+                   : g_data.power == Power::PluggedIn ? L"Plugged in" : L"On battery");
+    }
 
-    // Icon
-    D2D1_RECT_F iconRect = D2D1::RectF(MARGIN_X, yOffset, MARGIN_X + 20.0f, yOffset + 20.0f);
-    if (logo) {
-        g_pRenderTarget->DrawBitmap(logo, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    if (text[0]) {
+        Text(text, Small, info.left, cy, info.right - info.left, kLabel);
+    } else if (g_mode == Compact) {
+        swprintf(text, 96, L"%d%%", g_data.ramUsage);
+        Text(L"Memory", Small, info.left, cy, 60.0f, kMuted);
+        Text(text, SmallBold, info.left + 50.0f, cy, 40.0f, kText);
     } else {
-        g_pRenderTarget->DrawText(L"\u25A3", 1, g_pFormatHeader, &iconRect, g_pTextWhiteBrush);
-    }
-    
-    // Title
-    std::wstring fullTitle = (g_isCompactMode && !g_isAnimating) ? std::wstring(title) : std::wstring(title) + L": " + titleVal;
-    D2D1_RECT_F titleRect = D2D1::RectF(MARGIN_X + 24.0f, yOffset, MARGIN_X + innerW - 60.0f, yOffset + 20.0f);
-    g_pRenderTarget->DrawText(fullTitle.c_str(), (UINT32)fullTitle.length(), g_pFormatHeaderHardware ? g_pFormatHeaderHardware : g_pFormatHeader, &titleRect, g_pTextWhiteBrush);
-
-    // Temp
-    if (temp) {
-        D2D1_RECT_F tempRect = D2D1::RectF(MARGIN_X + innerW - 50.0f, yOffset, MARGIN_X + innerW, yOffset + 20.0f);
-        g_pRenderTarget->DrawText(temp, (UINT32)wcslen(temp), g_pFormatHeader, &tempRect, tempBrush ? tempBrush : stroke);
-    }
-    
-    if (g_isCompactMode && !g_isAnimating) {
-        wchar_t utilStr[32];
-        swprintf_s(utilStr, 32, L"Usage: %.0f%%", usage);
-        D2D1_RECT_F utilRect = D2D1::RectF(MARGIN_X + innerW - 120.0f, yOffset + 3.0f, MARGIN_X + innerW - 55.0f, yOffset + 20.0f);
-        g_pRenderTarget->DrawText(utilStr, (UINT32)wcslen(utilStr), g_pFormatSub, &utilRect, g_pTextMutedBrush);
-        return;
+        Network(info.left, cy);
     }
 
-    // Sub labels (Utilization & RPM)
-    float subY = yOffset + 30.0f;
-    D2D1_RECT_F utilLabelRect = D2D1::RectF(MARGIN_X, subY, MARGIN_X + 60.0f, subY + 20.0f);
-    g_pRenderTarget->DrawText(L"Usage:", 6, g_pFormatSub, &utilLabelRect, g_pTextMutedBrush);
-
-    wchar_t utilStr[32];
-    swprintf_s(utilStr, 32, L"%.0f%%", usage);
-    D2D1_RECT_F utilValRect = D2D1::RectF(MARGIN_X + 50.0f, subY, MARGIN_X + 100.0f, subY + 20.0f);
-    g_pRenderTarget->DrawText(utilStr, (UINT32)wcslen(utilStr), g_pFormatSub, &utilValRect, g_pTextWhiteBrush);
-
-    if (rpm) {
-        D2D1_RECT_F rpmValRect = D2D1::RectF(MARGIN_X + innerW - 100.0f, subY, MARGIN_X + innerW, subY + 20.0f);
-        g_pRenderTarget->DrawText(rpm, (UINT32)wcslen(rpm), g_pFormatSubRight ? g_pFormatSubRight : g_pFormatSub, &rpmValRect, g_pTextWhiteBrush);
+    if (g_data.power != Power::NoBattery) {
+        bool low = g_data.power == Power::OnBattery && g_data.batteryPercent <= kLowBattery;
+        swprintf(text, 96, L"%d%%", g_data.batteryPercent);
+        BatteryIcon(BatteryRight() - 44.0f, cy, low ? kHot : kMuted);
+        Text(text, SmallBold, BatteryRight(), cy, 38.0f, low ? kHot : kText, Right);
     }
 
-    // Sparkline
-    D2D1_RECT_F sparkArea = D2D1::RectF(MARGIN_X, subY + 30.0f, MARGIN_X + innerW, subY + 70.0f);
-    DrawSparkline(sparkArea, history, fill, stroke);
+    auto button = [](const Rect& r, bool hovered, Colour resting) {
+        if (hovered) FillRounded(r, 5.0f, kLine);
+        return hovered ? kText : resting;
+    };
+    Rect mode = ModeRect(), close = CloseRect();
+    Colour color = button(mode, g_hover == HoverMode, kMuted);
+    ModeIcon((mode.left + mode.right) / 2, cy, NextMode(), color);
+    color = button(close, g_hover == HoverClose, kFaint);
+    float cx = (close.left + close.right) / 2;
+    Line(cx - 3.5f, cy - 3.5f, cx + 3.5f, cy + 3.5f, color, 1.4f);
+    Line(cx - 3.5f, cy + 3.5f, cx + 3.5f, cy - 3.5f, color, 1.4f);
+
+    if (g_mode != Slim) Divider(g_stripBottom ? kModeSize[g_mode].height - kStripHeight : kStripHeight);
 }
 
-void OnPaint() {
-    HRESULT hr = CreateDeviceResources();
-    if (SUCCEEDED(hr)) {
-        g_pRenderTarget->BeginDraw();
-        g_pRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
-        g_pRenderTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+// Top of the readings in the expanded and compact layouts.
+static float ContentTop() { return g_stripBottom ? 0.0f : kStripHeight - 4.0f; }
 
-        D2D1_SIZE_F rtSize = g_pRenderTarget->GetSize();
-        D2D1_RECT_F card = D2D1::RectF(0.0f, 0.0f, rtSize.width, rtSize.height);
-        g_pRenderTarget->FillRectangle(&card, g_pCardBrush);
+// The expanded layout names the GPU. The smaller ones have no room, so the label says which it is.
+static const wchar_t* ShortGpuLabel() { return g_data.gpuIsIntegrated ? L"iGPU" : L"GPU"; }
 
-        const float MARGIN_X = 20.0f;
+static void ProcessorBlock(float y, const wchar_t* label, const wchar_t* name, int usage, int temp, int fan, const float (&history)[kHistoryLen]) {
+    const float right = kModeSize[Expanded].width - kPad;
+    Text(label, LabelBold, kPad, y + 9.0f, 40.0f, kLabel);
+    Text(name, Small, kPad + 33.0f, y + 9.0f, 118.0f, kMuted);
+    Temperature(temp, right - 62.0f, y + 9.0f);
+    Fan(fan, right, y + 9.0f);
 
-        // Handle (drag area)
-        float handleW = 60.0f;
-        float handleH = g_isHandleHovered ? 6.0f : 4.0f; // "go bold" -> thicker
-        float handleX = (rtSize.width - handleW) / 2.0f;
-        float handleY = 6.0f;
-        D2D1_ROUNDED_RECT handleRect = D2D1::RoundedRect(D2D1::RectF(handleX, handleY, handleX + handleW, handleY + handleH), handleH / 2.0f, handleH / 2.0f);
-        if (g_pHandleBrush) {
-            g_pHandleBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, g_isHandleHovered ? 0.6f : 0.2f));
-            g_pRenderTarget->FillRoundedRectangle(&handleRect, g_pHandleBrush);
-        }
-
-        // Title: Resource Monitor
-        D2D1_RECT_F titleRect = D2D1::RectF(MARGIN_X, 16.0f, rtSize.width - 40.0f, 38.0f);
-        g_pRenderTarget->DrawText(L"Resource Monitor", 16, g_pFormatTitle ? g_pFormatTitle : g_pFormatHeader, &titleRect, g_pTextWhiteBrush);
-
-        // Draw Close Button (Cross ✕) - Centered 32x32 hit target + Hover highlight pill
-        D2D1_RECT_F closeRect = D2D1::RectF(rtSize.width - 44.0f, 6.0f, rtSize.width - 12.0f, 38.0f);
-        if (g_isCloseHovered) {
-            D2D1_ROUNDED_RECT closeBg = D2D1::RoundedRect(closeRect, 6.0f, 6.0f);
-            if (g_pHoverBgBrush) {
-                g_pRenderTarget->FillRoundedRectangle(&closeBg, g_pHoverBgBrush);
-            }
-        }
-
-        IDWriteTextFormat* closeFmt = g_isCloseHovered ? g_pFormatCloseBold : g_pFormatCloseNormal;
-        ID2D1SolidColorBrush* closeBrush = g_isCloseHovered ? g_pTextWhiteBrush : g_pTextMutedBrush;
-        g_pRenderTarget->DrawText(L"\u2715", 1, closeFmt ? closeFmt : g_pFormatHeader, &closeRect, closeBrush);
-
-        // Draw Toggle Button
-        D2D1_RECT_F toggleRect = D2D1::RectF(rtSize.width - 80.0f, 6.0f, rtSize.width - 48.0f, 38.0f);
-        if (g_isToggleHovered) {
-            D2D1_ROUNDED_RECT toggleBg = D2D1::RoundedRect(toggleRect, 6.0f, 6.0f);
-            if (g_pHoverBgBrush) {
-                g_pRenderTarget->FillRoundedRectangle(&toggleBg, g_pHoverBgBrush);
-            }
-        }
-        if (g_pExpandLogo) {
-            float cx = toggleRect.left + (toggleRect.right - toggleRect.left) / 2.0f;
-            float cy = toggleRect.top + (toggleRect.bottom - toggleRect.top) / 2.0f;
-            
-            float maxH = 430.0f;
-            float minH = 120.0f;
-            float progress = (g_currentHeight - minH) / (maxH - minH);
-            if (progress < 0.0f) progress = 0.0f;
-            if (progress > 1.0f) progress = 1.0f;
-            float angle = progress * -180.0f;
-            
-            g_pRenderTarget->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(cx, cy)));
-            float iconSize = 16.0f;
-            D2D1_RECT_F destRect = D2D1::RectF(cx - iconSize/2, cy - iconSize/2, cx + iconSize/2, cy + iconSize/2);
-            float opacity = g_isToggleHovered ? 1.0f : 0.6f;
-            g_pRenderTarget->DrawBitmap(g_pExpandLogo, destRect, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            g_pRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
-        } else {
-            IDWriteTextFormat* toggleFmt = g_isToggleHovered ? g_pFormatCloseBold : g_pFormatCloseNormal;
-            ID2D1SolidColorBrush* toggleBrush = g_isToggleHovered ? g_pTextWhiteBrush : g_pTextMutedBrush;
-            const wchar_t* toggleIcon = g_isCompactMode ? L"\u25BC" : L"\u25B2";
-            g_pRenderTarget->DrawText(toggleIcon, 1, toggleFmt ? toggleFmt : g_pFormatHeader, &toggleRect, toggleBrush);
-        }
-
-        float y = 42.0f;
-
-        // Top Divider below Title
-        g_pRenderTarget->DrawLine(D2D1::Point2F(MARGIN_X, y), D2D1::Point2F(rtSize.width - MARGIN_X, y), g_pBorderBrush, 1.0f);
-        y += 10.0f;
-
-        // CPU Block
-        wchar_t cpuTempStr[32] = L"--\u00B0C";
-        if (g_cpuTemp > 0) swprintf_s(cpuTempStr, 32, L"%u\u00B0C", g_cpuTemp);
-        wchar_t cpuFanBuf[32];
-        swprintf_s(cpuFanBuf, 32, (g_cpuFan > 100 || g_cpuFan == 0) ? L"%u RPM" : L"%u%% Fan", g_cpuFan);
-        wchar_t* cpuFanStr = cpuFanBuf;
-
-        DrawBlock(y, L"CPU", g_cpuName.c_str(), cpuTempStr, g_cpuUsage, cpuFanStr, g_cpuHistory, g_pSparkCpuBrush, g_pSparkCpuStroke, g_pCpuLogo, GetTempSeverityBrush(g_cpuTemp, g_pSparkCpuStroke));
-        y += (g_isCompactMode && !g_isAnimating) ? 35.0f : 115.0f;
-
-        // GPU Block
-        if (g_pSelectedGpu) {
-            wchar_t tempStr[32] = L"--\u00B0C";
-            wchar_t* fanStr = NULL;
-            
-            // Mirror CPU temp for integrated GPU ONLY if no specific iGPU temp returned
-            if (!g_pSelectedGpu->isDedicated && g_pSelectedGpu->temp == 0 && g_cpuTemp > 0) {
-                g_pSelectedGpu->temp = g_cpuTemp;
-            }
-            
-            if (g_pSelectedGpu->temp > 0) {
-                swprintf_s(tempStr, 32, L"%u\u00B0C", g_pSelectedGpu->temp);
-            }
-            
-            wchar_t fanBuf[32];
-            swprintf_s(fanBuf, 32, (g_pSelectedGpu->fan > 100 || g_pSelectedGpu->fan == 0) ? L"%u RPM" : L"%u%% Fan", g_pSelectedGpu->fan);
-            fanStr = fanBuf;
-            
-            DrawBlock(y, L"GPU", g_pSelectedGpu->name.c_str(), tempStr, g_pSelectedGpu->usage, fanStr, g_pSelectedGpu->history, g_pSparkGpuBrush, g_pSparkGpuStroke, g_pGpuLogo, GetTempSeverityBrush(g_pSelectedGpu->temp, g_pSparkGpuStroke));
-        }
-        
-        if (g_isCompactMode && !g_isAnimating) {
-            hr = g_pRenderTarget->EndDraw();
-            if (hr == D2DERR_RECREATE_TARGET) {
-                DiscardDeviceResources();
-            }
-            return;
-        }
-
-        y += 120.0f;
-
-        // Divider
-        g_pRenderTarget->DrawLine(D2D1::Point2F(MARGIN_X, y), D2D1::Point2F(rtSize.width - MARGIN_X, y), g_pBorderBrush, 1.0f);
-        y += 5.0f;
-
-        // RAM Section
-        D2D1_RECT_F ramIconRect = D2D1::RectF(MARGIN_X - 2.0f, y, MARGIN_X + 22.0f, y + 24.0f);
-        if (g_pRamLogo) {
-            g_pRenderTarget->DrawBitmap(g_pRamLogo, ramIconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        } else {
-            g_pRenderTarget->DrawText(L"\u25A4", 1, g_pFormatSub, &ramIconRect, g_pTextWhiteBrush);
-        }
-        
-        // Title: RAM: System Memory
-        float innerW = rtSize.width - MARGIN_X * 2.0f;
-        D2D1_RECT_F ramTitleRect = D2D1::RectF(MARGIN_X + 24.0f, y, MARGIN_X + innerW - 20.0f, y + 20.0f);
-        g_pRenderTarget->DrawText(L"RAM: System Memory", 18, g_pFormatHeaderHardware ? g_pFormatHeaderHardware : g_pFormatHeader, &ramTitleRect, g_pTextWhiteBrush);
-
-        // Usage Label & Value
-        float ramSubY = y + 26.0f;
-        D2D1_RECT_F utilLabelRect = D2D1::RectF(MARGIN_X, ramSubY, MARGIN_X + 60.0f, ramSubY + 20.0f);
-        g_pRenderTarget->DrawText(L"Usage:", 6, g_pFormatSub, &utilLabelRect, g_pTextMutedBrush);
-
-        wchar_t utilStr[32];
-        swprintf_s(utilStr, 32, L"%.0f%%", g_ramUsage);
-        D2D1_RECT_F utilValRect = D2D1::RectF(MARGIN_X + 50.0f, ramSubY, MARGIN_X + 100.0f, ramSubY + 20.0f);
-        g_pRenderTarget->DrawText(utilStr, (UINT32)wcslen(utilStr), g_pFormatSub, &utilValRect, g_pTextWhiteBrush);
-
-        // Used GB (Top Right)
-        wchar_t ramUsedStr[32];
-        swprintf_s(ramUsedStr, 32, L"%.1f GB used", g_ramUsedGB);
-        D2D1_RECT_F ramUsedRect = D2D1::RectF(MARGIN_X + innerW - 150.0f, y, MARGIN_X + innerW, y + 20.0f);
-        g_pRenderTarget->DrawText(ramUsedStr, (UINT32)wcslen(ramUsedStr), g_pFormatHeaderRight ? g_pFormatHeaderRight : g_pFormatHeaderHardware, &ramUsedRect, g_pProgressFgBrush);
-
-        // Total GB (Bottom Right)
-        wchar_t ramTotalStr[32];
-        swprintf_s(ramTotalStr, 32, L"%.1f GB total", g_ramTotalGB);
-        D2D1_RECT_F ramTotalRect = D2D1::RectF(MARGIN_X + innerW - 150.0f, ramSubY, MARGIN_X + innerW, ramSubY + 20.0f);
-        g_pRenderTarget->DrawText(ramTotalStr, (UINT32)wcslen(ramTotalStr), g_pFormatSubRight ? g_pFormatSubRight : g_pFormatSub, &ramTotalRect, g_pTextMutedBrush);
-        
-        y += 52.0f;
-
-        // RAM Progress Bar
-        float barH = 2.0f;
-        D2D1_ROUNDED_RECT barBg = D2D1::RoundedRect(D2D1::RectF(MARGIN_X, y, rtSize.width - MARGIN_X, y + barH), barH/2, barH/2);
-        if (g_pFaintGrayBrush) {
-            g_pRenderTarget->FillRoundedRectangle(&barBg, g_pFaintGrayBrush);
-        }
-        
-        float fgW = (rtSize.width - MARGIN_X * 2.0f) * (float)(g_ramUsage / 100.0);
-        if (fgW < barH) fgW = barH;
-        D2D1_ROUNDED_RECT barFg = D2D1::RoundedRect(D2D1::RectF(MARGIN_X, y, MARGIN_X + fgW, y + barH), barH/2, barH/2);
-        g_pRenderTarget->FillRoundedRectangle(&barFg, g_pProgressFgBrush);
-
-        y += 10.0f;
-
-        // Divider (separating RAM and Wi-Fi/Battery)
-        g_pRenderTarget->DrawLine(D2D1::Point2F(MARGIN_X, y), D2D1::Point2F(rtSize.width - MARGIN_X, y), g_pBorderBrush, 1.0f);
-        y += 4.0f;
-
-        // Store current y position for side-by-side layout
-        float startY = y;
-        float divX = rtSize.width * 0.55f;
-
-        // ---- Network Section (Left Half) ----
-        wchar_t netStr[32];
-        
-        std::wstring netTitle = L"Wi-fi: " + g_wifiName;
-        D2D1_RECT_F netTitleRect = D2D1::RectF(MARGIN_X, startY, divX, startY + 20.0f);
-        g_pRenderTarget->DrawText(netTitle.c_str(), (UINT32)netTitle.length(), g_pFormatSub, &netTitleRect, g_pTextMutedBrush);
-
-        float subY = startY + 27.0f;
-        
-        // Download
-        D2D1_RECT_F dlIconRect = D2D1::RectF(MARGIN_X, subY, MARGIN_X + 16.0f, subY + 16.0f);
-        if (g_pDownloadLogo) {
-            g_pRenderTarget->DrawBitmap(g_pDownloadLogo, dlIconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        } else {
-            g_pRenderTarget->DrawText(L"\u2193", 1, g_pFormatSub, &dlIconRect, g_pDownloadBrush);
-        }
-        FormatNetworkSpeed(g_netDown, netStr, 32);
-        D2D1_RECT_F dlValRect = D2D1::RectF(MARGIN_X + 20.0f, subY - 2.0f, MARGIN_X + 70.0f, subY + 18.0f);
-        g_pRenderTarget->DrawText(netStr, (UINT32)wcslen(netStr), g_pFormatSub, &dlValRect, g_pTextWhiteBrush);
-
-        // Upload
-        float upX = MARGIN_X + 76.0f;
-        D2D1_RECT_F ulIconRect = D2D1::RectF(upX, subY, upX + 16.0f, subY + 16.0f);
-        if (g_pUploadLogo) {
-            g_pRenderTarget->DrawBitmap(g_pUploadLogo, ulIconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        } else {
-            g_pRenderTarget->DrawText(L"\u2191", 1, g_pFormatSub, &ulIconRect, g_pUploadBrush);
-        }
-        FormatNetworkSpeed(g_netUp, netStr, 32);
-        D2D1_RECT_F ulValRect = D2D1::RectF(upX + 20.0f, subY - 2.0f, divX, subY + 18.0f);
-        g_pRenderTarget->DrawText(netStr, (UINT32)wcslen(netStr), g_pFormatSub, &ulValRect, g_pTextWhiteBrush);
-
-        // Vertical Divider
-        g_pRenderTarget->DrawLine(D2D1::Point2F(divX, startY + 5.0f), D2D1::Point2F(divX, startY + 45.0f), g_pBorderBrush, 1.0f);
-
-        // ---- Battery Section (Right Half) ----
-        if (g_hasBattery) {
-            float batX = divX + 10.0f;
-            float batY = startY;
-
-            // Battery Title
-            D2D1_RECT_F batTitleRect = D2D1::RectF(batX, batY, rtSize.width - MARGIN_X, batY + 20.0f);
-            g_pRenderTarget->DrawText(L"Battery", 7, g_pFormatSub, &batTitleRect, g_pTextMutedBrush);
-            
-            // Battery Icon drawing
-            float iconX = batX;
-            float iconY = batY + 23.0f;
-            D2D1_RECT_F batIconRect = D2D1::RectF(iconX, iconY, iconX + 24.0f, iconY + 24.0f);
-            
-            ID2D1Bitmap* pBatLogo = NULL;
-            const wchar_t* statusText = L"";
-
-            bool isSmartCharged = (g_acStatus == 1 && g_isCharging == 0 && g_batteryPercent >= 75 && g_batteryPercent <= 85);
-            
-            if (isSmartCharged) {
-                pBatLogo = g_pSmartChargedLogo;
-                statusText = L"Smart Charged";
-            } else {
-                statusText = g_isCharging ? L"Charging" : (g_acStatus == 1 ? L"Plugged In" : L"On Battery");
-                if (g_isCharging) {
-                    pBatLogo = g_pBatteryChargingLogo;
-                } else if (g_batteryPercent <= 10) {
-                    pBatLogo = g_pBatteryEmptyLogo;
-                } else if (g_batteryPercent <= 35) {
-                    pBatLogo = g_pBatteryOneQuarterLogo;
-                } else if (g_batteryPercent <= 65) {
-                    pBatLogo = g_pBatteryHalfLogo;
-                } else if (g_batteryPercent <= 85) {
-                    pBatLogo = g_pBatteryThreeQuartersLogo;
-                } else {
-                    pBatLogo = g_pBatteryFullLogo;
-                }
-            }
-
-            if (pBatLogo) {
-                g_pRenderTarget->DrawBitmap(pBatLogo, batIconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            }
-
-            // Battery Percentage & Status text
-            wchar_t batStr[32];
-            swprintf_s(batStr, 32, L"%d%%", g_batteryPercent);
-            D2D1_RECT_F pctRect = D2D1::RectF(iconX + 26.0f, iconY - 4.0f, rtSize.width - MARGIN_X, iconY + 14.0f);
-            g_pRenderTarget->DrawText(batStr, (UINT32)wcslen(batStr), g_pFormatHeader, &pctRect, g_pTextWhiteBrush);
-            
-            D2D1_RECT_F statRect = D2D1::RectF(iconX + 26.0f, iconY + 12.0f, rtSize.width - MARGIN_X, iconY + 27.0f);
-            
-            // Use a smaller text format if available, otherwise reuse Sub
-            g_pRenderTarget->DrawText(statusText, (UINT32)wcslen(statusText), g_pFormatSub, &statRect, g_pTextMutedBrush);
-        }
-
-        hr = g_pRenderTarget->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET) {
-            DiscardDeviceResources();
-        }
-    }
+    wchar_t s[16];
+    swprintf(s, 16, L"%d", usage);
+    Text(s, Big, kPad - 1.0f, y + 40.0f, 64.0f, kText);
+    Text(L"%", Percent, kPad + TextWidth(s, Big) + 1.0f, y + 46.5f, 20.0f, kMuted);
+    Graph(history, 100.0f, y + 23.0f, right - 100.0f, 34.0f);
 }
 
-LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+static void DrawExpanded() {
+    const float right = kModeSize[Expanded].width - kPad, top = ContentTop();
+    ProcessorBlock(top + 12.0f, L"CPU", g_data.cpuName, g_data.cpuUsage, g_data.cpuTemp, g_data.cpuFan, g_data.cpuHistory);
+    ProcessorBlock(top + 84.0f, L"GPU", g_data.gpuName, g_data.gpuUsage, g_data.gpuTemp, g_data.gpuFan, g_data.gpuHistory);
+
+    wchar_t s[48];
+    Text(L"Memory", LabelBold, kPad, top + 165.0f, 80.0f, kLabel);
+    swprintf(s, 48, L"%d%%", g_data.ramUsage);
+    Text(s, SmallBold, right, top + 165.0f, 40.0f, kText, Right);
+    swprintf(s, 48, L"%.1f of %.1f GB", g_data.ramUsedGB, g_data.ramTotalGB);
+    Text(s, Small, right - 40.0f, top + 165.0f, 120.0f, kMuted, Right);
+    Bar(kPad, top + 180.0f, right - kPad, 4.0f, kLine);
+    Bar(kPad, top + 180.0f, std::max(4.0f, (right - kPad) * g_data.ramUsage / 100.0f), 4.0f, kAccent);
+}
+
+static void DrawCompact() {
+    const float right = kModeSize[Compact].width - kPad, top = ContentTop();
+    auto row = [&](float cy, const wchar_t* label, int usage, int temp, int fan, const float (&history)[kHistoryLen]) {
+        wchar_t s[16];
+        swprintf(s, 16, L"%d%%", usage);
+        Text(label, LabelBold, kPad, cy, 40.0f, kLabel);
+        Text(s, CompactBold, kPad + 82.0f, cy, 48.0f, kText, Right);
+        Graph(history, kPad + 92.0f, cy - 9.0f, 70.0f, 18.0f);
+        Temperature(temp, right - 62.0f, cy);
+        Fan(fan, right, cy);
+    };
+    row(top + 22.0f, L"CPU", g_data.cpuUsage, g_data.cpuTemp, g_data.cpuFan, g_data.cpuHistory);
+    row(top + 49.0f, ShortGpuLabel(), g_data.gpuUsage, g_data.gpuTemp, g_data.gpuFan, g_data.gpuHistory);
+}
+
+static void DrawSlim() {
+    const float cy = StripY(), left = SlimLeft();
+    auto group = [cy](float x, float labelWidth, const wchar_t* label, int usage, int temp, int fan) {
+        wchar_t s[16];
+        swprintf(s, 16, L"%d%%", usage);
+        Text(label, LabelBold, x, cy, 40.0f, kLabel);
+        x += labelWidth + 35.0f;
+        Text(s, SmallBold, x, cy, 40.0f, kText, Right);
+        Temperature(temp, x + 35.0f, cy);
+        Fan(fan, x + 91.0f, cy);
+    };
+    auto separator = [cy](float x) { Line(x, cy - 8.0f, x, cy + 8.0f, kLine, 1.0f); };
+    group(left, 25.0f, L"CPU", g_data.cpuUsage, g_data.cpuTemp, g_data.cpuFan);
+    separator(left + 160.0f);
+    group(left + 169.0f, 31.0f, ShortGpuLabel(), g_data.gpuUsage, g_data.gpuTemp, g_data.gpuFan);
+    separator(left + 335.0f);
+    wchar_t s[16];
+    swprintf(s, 16, L"%d%%", g_data.ramUsage);
+    Text(L"RAM", LabelBold, left + 344.0f, cy, 40.0f, kLabel);
+    Text(s, SmallBold, left + 411.0f, cy, 40.0f, kText, Right);
+    separator(left + 420.0f);
+    separator(left + 557.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+// Makes the canvas match the window size.
+static bool PrepareCanvas(HDC hdc, int width, int height) {
+    SIZE size = {};
+    if (g_shapes && SUCCEEDED(g_canvas->GetSize(&size)) && size.cx == width && size.cy == height) return true;
+    delete g_shapes; // it holds on to the old bitmap
+    g_shapes = NULL;
+
+    if (g_canvas) {
+        if (FAILED(g_canvas->Resize(width, height))) return false;
+    } else {
+        IDWriteGdiInterop* interop = NULL;
+        if (FAILED(g_pDWriteFactory->GetGdiInterop(&interop))) return false;
+        interop->CreateBitmapRenderTarget(hdc, width, height, &g_canvas);
+        interop->Release();
+        if (!g_canvas) return false;
+        g_canvas->SetPixelsPerDip(1.0f); // text is laid out in real pixels
+    }
+
+    g_shapes = new Gdiplus::Graphics(g_canvas->GetMemoryDC());
+    g_shapes->SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g_shapes->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    g_shapes->SetPageUnit(Gdiplus::UnitPixel);
+    g_shapes->ScaleTransform(g_dpiScale, g_dpiScale);
+    return true;
+}
+
+// Turns the finished drawing into see-through pixels with premultiplied alpha, as
+// UpdateLayeredWindow expects. The further a pixel is from the background colour, the more solid
+// it becomes, so only the background shows what is behind it.
+static bool MakeBackgroundSeeThrough() {
+    GdiFlush();
+    BITMAP bitmap = {};
+    if (!GetObject(GetCurrentObject(g_canvas->GetMemoryDC(), OBJ_BITMAP), sizeof(bitmap), &bitmap) || !bitmap.bmBits || bitmap.bmBitsPixel != 32) return false;
+    const int width = bitmap.bmWidth, height = bitmap.bmHeight;
+    const int surface[3] = {kSurface & 255, kSurface >> 8 & 255, kSurface >> 16 & 255}; // blue, green, red
+    const float radius = kCornerRadius * g_dpiScale;
+    DWORD background = (DWORD)kOpacity << 24; // most pixels are plain background, so work this out once
+    for (int i = 0; i < 3; ++i) background |= (DWORD)(surface[i] - surface[i] * (255 - kOpacity) / 255) << (8 * i);
+
+    for (int y = 0; y < height; ++y) {
+        BYTE* pixel = (BYTE*)bitmap.bmBits + y * bitmap.bmWidthBytes;
+        float cornerY = std::max(radius - (y + 0.5f), (y + 0.5f) - (height - radius));
+        for (int x = 0; x < width; ++x, pixel += 4) {
+            if (cornerY <= 0.0f && (*(DWORD*)pixel & 0xFFFFFF) == kSurface) {
+                *(DWORD*)pixel = background;
+                continue;
+            }
+            int difference = 0;
+            for (int i = 0; i < 3; ++i) difference = std::max(difference, std::abs(pixel[i] - surface[i]));
+            int alpha = kOpacity + (255 - kOpacity) * std::min(difference, 100) / 100;
+            for (int i = 0; i < 3; ++i) pixel[i] = (BYTE)std::max(0, pixel[i] - surface[i] * (255 - alpha) / 255);
+            pixel[3] = (BYTE)alpha;
+
+            if (cornerY <= 0.0f) continue;
+            float cornerX = std::max(radius - (x + 0.5f), (x + 0.5f) - (width - radius));
+            if (cornerX <= 0.0f) continue;
+            float inside = std::min(1.0f, std::max(0.0f, radius - std::sqrt(cornerX * cornerX + cornerY * cornerY) + 0.5f));
+            for (int i = 0; i < 4; ++i) pixel[i] = (BYTE)(pixel[i] * inside + 0.5f);
+        }
+    }
+    return true;
+}
+
+// Draws the widget at this place and size on the screen, in one step.
+static void Paint(const RECT& r) {
+    POINT position = {r.left, r.top}, origin = {0, 0};
+    SIZE size = {r.right - r.left, r.bottom - r.top};
+    if (!g_hwnd || size.cx <= 0 || size.cy <= 0) return;
+    HDC screen = GetDC(NULL);
+    if (PrepareCanvas(screen, size.cx, size.cy)) {
+        g_shapes->Clear(Ink(kSurface));
+        switch (g_mode) {
+            case Expanded: DrawExpanded(); break;
+            case Compact: DrawCompact(); break;
+            default: DrawSlim(); break;
+        }
+        Strip();
+        g_shapes->Flush(Gdiplus::FlushIntentionSync);
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        if (MakeBackgroundSeeThrough()) UpdateLayeredWindow(g_hwnd, screen, &position, &size, g_canvas->GetMemoryDC(), &origin, 0, &blend, ULW_ALPHA);
+    }
+    ReleaseDC(NULL, screen);
+}
+
+static void Paint() {
+    RECT r;
+    if (GetWindowRect(g_hwnd, &r)) Paint(r);
+}
+
+// Everything the current layout shows, as text. If it has not changed there is nothing to redraw.
+static std::wstring DisplayKey() {
+    wchar_t s[256];
+    swprintf(s, 256, L"%d|%d %d %d|%d %d %d %d %ls|%d %.1f|%.1f %.1f|%d %d|%ls", (int)g_mode,
+             g_data.cpuUsage, g_data.cpuTemp, g_data.cpuFan, g_data.gpuUsage, g_data.gpuTemp, g_data.gpuFan, (int)g_data.gpuIsIntegrated, g_data.gpuName,
+             g_data.ramUsage, g_mode == Expanded ? g_data.ramUsedGB : 0.0,
+             g_mode == Compact ? 0.0 : g_data.netDownMbps, g_mode == Compact ? 0.0 : g_data.netUpMbps,
+             g_data.batteryPercent, (int)g_data.power, g_data.wifiName);
+    std::wstring key = s;
+    if (g_mode != Slim) {
+        for (const auto& history : {g_data.cpuHistory, g_data.gpuHistory})
+            for (int i = 0; i < kHistoryLen; ++i) key += (wchar_t)(L' ' + (int)history[i]);
+    }
+    return key;
+}
+
+// ---------------------------------------------------------------------------
+// Position, size and settings
+// ---------------------------------------------------------------------------
+
+static SIZE PixelSize(Mode mode) {
+    return {(LONG)lroundf(kModeSize[mode].width * g_dpiScale), (LONG)lroundf(kModeSize[mode].height * g_dpiScale)};
+}
+
+static RECT WorkArea(const RECT& r) {
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfo(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi);
+    return mi.rcWork;
+}
+
+// Moves a window rectangle fully onto the nearest screen.
+static RECT KeepOnScreen(RECT r) {
+    RECT work = WorkArea(r);
+    LONG dx = 0, dy = 0;
+    if (r.right > work.right) dx = work.right - r.right;
+    if (r.left + dx < work.left) dx = work.left - r.left;
+    if (r.bottom > work.bottom) dy = work.bottom - r.bottom;
+    if (r.top + dy < work.top) dy = work.top - r.top;
+    OffsetRect(&r, dx, dy);
+    return r;
+}
+
+// Picks a corner from which every layout fits on the screen. Keeps the current one if it does.
+static void ChooseCorner(const RECT& r) {
+    RECT work = WorkArea(r);
+    LONG widest = PixelSize(Slim).cx, tallest = PixelSize(Expanded).cy;
+    bool leftFits = r.left + widest <= work.right, rightFits = r.right - widest >= work.left;
+    bool topFits = r.top + tallest <= work.bottom, bottomFits = r.bottom - tallest >= work.top;
+    if (g_buttonsLeft ? !leftFits && rightFits : !rightFits && leftFits) g_buttonsLeft = !g_buttonsLeft;
+    if (g_stripBottom ? !bottomFits && topFits : !topFits && bottomFits) g_stripBottom = !g_stripBottom;
+}
+
+static void SaveSettings(const RECT& r) {
+    auto save = [](const wchar_t* name, LONG value) {
+        RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, name, REG_DWORD, &value, sizeof(value));
+    };
+    save(L"Mode", g_mode);
+    save(L"X", r.left);
+    save(L"Y", r.top);
+    save(L"ButtonsLeft", g_buttonsLeft);
+    save(L"StripBottom", g_stripBottom);
+}
+
+static bool LoadSetting(const wchar_t* name, LONG* value) {
+    DWORD size = sizeof(*value);
+    return RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, name, RRF_RT_REG_DWORD, NULL, value, &size) == ERROR_SUCCESS;
+}
+
+static RECT StartingRect() {
+    LONG mode = Expanded, x = 0, y = 0, flag = 0;
+    if (LoadSetting(L"Mode", &mode) && mode >= 0 && mode < ModeCount) g_mode = (Mode)mode;
+    SIZE size = PixelSize(g_mode);
+    if (!LoadSetting(L"X", &x) || !LoadSetting(L"Y", &y)) {
+        x = GetSystemMetrics(SM_CXSCREEN) - size.cx - 20;
+        y = 20;
+    }
+    if (LoadSetting(L"ButtonsLeft", &flag)) g_buttonsLeft = flag != 0;
+    if (LoadSetting(L"StripBottom", &flag)) g_stripBottom = flag != 0;
+    RECT r = KeepOnScreen({x, y, x + size.cx, y + size.cy});
+    ChooseCorner(r);
+    return r;
+}
+
+// After a drag or a screen change: stay on screen, and pick the corner to grow from.
+static void Settle() {
+    RECT r;
+    GetWindowRect(g_hwnd, &r);
+    r = KeepOnScreen(r);
+    ChooseCorner(r);
+    Paint(r);
+    SaveSettings(r);
+}
+
+// Changes the size at once, without animating, so the button does not shake under the mouse.
+static void SwitchMode() {
+    RECT r;
+    GetWindowRect(g_hwnd, &r);
+    g_mode = NextMode();
+    SIZE size = PixelSize(g_mode);
+    if (g_buttonsLeft) r.right = r.left + size.cx;
+    else r.left = r.right - size.cx;
+    if (g_stripBottom) r.top = r.bottom - size.cy;
+    else r.bottom = r.top + size.cy;
+    r = KeepOnScreen(r);
+    Paint(r);
+    SaveSettings(r);
+}
+
+// ---------------------------------------------------------------------------
+// Window
+// ---------------------------------------------------------------------------
+
+static Hover HitTest(LPARAM lParam) {
+    float x = GET_X_LPARAM(lParam) / g_dpiScale, y = GET_Y_LPARAM(lParam) / g_dpiScale;
+    auto inside = [&](const Rect& r) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; };
+    if (inside(CloseRect())) return HoverClose;
+    if (inside(ModeRect())) return HoverMode;
+    if (g_data.power != Power::NoBattery && inside(BatteryRect())) return HoverBattery;
+    if (g_mode != Compact && inside(InfoRect())) return HoverNetwork;
+    return HoverElsewhere;
+}
+
+static void SetHover(Hover hover) {
+    if (hover == g_hover) return;
+    g_hover = hover;
+    Paint();
+}
+
+static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
-        case WM_NCHITTEST: {
+        case WM_NCHITTEST:
             return HTCLIENT;
-        }
+
         case WM_MOUSEMOVE: {
-            if (!g_isTrackingMouse) {
-                TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
-                TrackMouseEvent(&tme);
-                g_isTrackingMouse = true;
-            }
-            float dipX = (float)(short)LOWORD(lParam) / g_dpiScale;
-            float dipY = (float)(short)HIWORD(lParam) / g_dpiScale;
-            
-            float targetW = 320.0f;
-            if (g_pRenderTarget) {
-                D2D1_SIZE_F s = g_pRenderTarget->GetSize();
-                targetW = s.width;
-            }
-            
-            bool hoveredClose = (dipX >= targetW - 44.0f && dipX <= targetW - 12.0f && dipY >= 6.0f && dipY <= 38.0f);
-            bool hoveredToggle = (dipX >= targetW - 80.0f && dipX <= targetW - 48.0f && dipY >= 6.0f && dipY <= 38.0f);
-            
-            float handleW = 60.0f;
-            float handleX = (targetW - handleW) / 2.0f;
-            bool hoveredHandle = (dipX >= handleX - 20.0f && dipX <= handleX + handleW + 20.0f && dipY <= 20.0f);
-            
-            if (hoveredClose != g_isCloseHovered || hoveredHandle != g_isHandleHovered || hoveredToggle != g_isToggleHovered) {
-                g_isCloseHovered = hoveredClose;
-                g_isHandleHovered = hoveredHandle;
-                g_isToggleHovered = hoveredToggle;
-                InvalidateRect(hwnd, NULL, FALSE);
-            }
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            SetHover(HitTest(lParam));
             return 0;
         }
-        case WM_MOUSELEAVE: {
-            g_isTrackingMouse = false;
-            if (g_isCloseHovered || g_isHandleHovered || g_isToggleHovered) {
-                g_isCloseHovered = false;
-                g_isHandleHovered = false;
-                g_isToggleHovered = false;
-                InvalidateRect(hwnd, NULL, FALSE);
-            }
+
+        case WM_MOUSELEAVE:
+            SetHover(HoverNone);
             return 0;
-        }
-        case WM_LBUTTONDOWN: {
-            float dipX = (float)(short)LOWORD(lParam) / g_dpiScale;
-            float dipY = (float)(short)HIWORD(lParam) / g_dpiScale;
-            
-            float targetW = 320.0f;
-            if (g_pRenderTarget) {
-                D2D1_SIZE_F s = g_pRenderTarget->GetSize();
-                targetW = s.width;
-            }
-            
-            if (dipX >= targetW - 44.0f && dipX <= targetW - 12.0f && dipY >= 6.0f && dipY <= 38.0f) {
-                DestroyWindow(hwnd);
-            } else if (dipX >= targetW - 80.0f && dipX <= targetW - 48.0f && dipY >= 6.0f && dipY <= 38.0f) {
-                g_isCompactMode = !g_isCompactMode;
-                g_targetHeight = g_isCompactMode ? 120.0f : 430.0f;
-                g_isAnimating = true;
-                SetTimer(hwnd, 2, 16, NULL);
-            } else {
-                float handleW = 60.0f;
-                float handleX = (targetW - handleW) / 2.0f;
-                if (dipX >= handleX - 20.0f && dipX <= handleX + handleW + 20.0f && dipY <= 20.0f) {
+
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: // so quick repeated clicks on the button all count
+            switch (HitTest(lParam)) {
+                case HoverClose: // closes on release, if the mouse is still on the button
+                    SetCapture(hwnd); // may send WM_CAPTURECHANGED, so this comes first
+                    g_closePressed = true;
+                    break;
+                case HoverMode:
+                    SwitchMode();
+                    break;
+                default: // drag from anywhere else
                     ReleaseCapture();
                     SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-                }
-            }
-            return 0;
-        }
-        case WM_CREATE:
-            g_cpuName = GetCPUName();
-            SetTimer(hwnd, 1, 1000, NULL);
-            InitNVML();
-            InitWMI();
-            InitLenovoWMI();
-            InitLenovoFanMethodWMI();
-            InitADL();
-            GetSystemTimes(&g_prevSysIdle, &g_prevSysKernel, &g_prevSysUser);
-            EnumerateGPUs();
-            InitPerfCounters();
-            CalculateResourceUsage();
-            return 0;
-
-        case WM_TIMER:
-            if (wParam == 1) {
-                CalculateResourceUsage();
-                InvalidateRect(hwnd, NULL, FALSE);
-            } else if (wParam == 2) {
-                // Animation timer
-                if (abs(g_currentHeight - g_targetHeight) < 1.0f) {
-                    g_currentHeight = g_targetHeight;
-                    g_isAnimating = false;
-                    KillTimer(hwnd, 2);
-                } else {
-                    g_currentHeight += (g_targetHeight - g_currentHeight) * 0.3f;
-                }
-                int newHeight = (int)(g_currentHeight * g_dpiScale);
-                SetWindowPos(hwnd, NULL, 0, 0, (int)(320 * g_dpiScale), newHeight, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-                InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
 
-        case WM_PAINT:
-            OnPaint();
-            ValidateRect(hwnd, NULL);
+        case WM_LBUTTONUP:
+            if (g_closePressed) {
+                bool onButton = HitTest(lParam) == HoverClose;
+                g_closePressed = false;
+                ReleaseCapture();
+                if (onButton) {
+                    g_exiting = true;
+                    DestroyWindow(hwnd);
+                }
+            }
             return 0;
-            
-        case WM_SIZE: {
-            if (g_pRenderTarget) {
-                UINT width = LOWORD(lParam);
-                UINT height = HIWORD(lParam);
-                g_pRenderTarget->Resize(D2D1::SizeU(width, height));
+
+        case WM_CAPTURECHANGED:
+            g_closePressed = false;
+            return 0;
+
+        case WM_EXITSIZEMOVE:
+        case WM_DISPLAYCHANGE:
+            Settle();
+            return 0;
+
+        case WM_APP_SENSORS: {
+            g_data = GetSnapshot();
+            std::wstring key = DisplayKey();
+            if (key != g_drawnKey) {
+                g_drawnKey.swap(key);
+                Paint();
             }
             return 0;
         }
 
-        case WM_ERASEBKGND:
-            return 1;
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_POWERSETTINGCHANGE) {
+                const POWERBROADCAST_SETTING* setting = (const POWERBROADCAST_SETTING*)lParam;
+                if (IsEqualGUID(setting->PowerSetting, GUID_CONSOLE_DISPLAY_STATE)) SetSensorsPaused(setting->Data[0] == 0);
+            } else if (wParam == PBT_APMRESUMEAUTOMATIC) {
+                ReconnectSensors();
+            }
+            return TRUE;
 
         case WM_NCCALCSIZE:
             if (wParam == TRUE) return 0;
             break;
 
+        case WM_CLOSE:
+            g_exiting = true;
+            DestroyWindow(hwnd);
+            return 0;
+
         case WM_DESTROY:
-            ShutdownPerfCounters();
-            SafeRelease(&g_pSvc);
-            SafeRelease(&g_pLoc);
-            SafeRelease(&g_pLenovoInParamsDef);
-            SafeRelease(&g_pLenovoFanInParamsDef_Speed);
-            SafeRelease(&g_pLenovoFanInParamsDef_Temp);
-            
-            if (g_adlContext && g_pADL2_Main_Control_Destroy) {
-                g_pADL2_Main_Control_Destroy(g_adlContext);
-            }
-            if (g_hAdl) {
-                FreeLibrary(g_hAdl);
-                g_hAdl = NULL;
-            }
-            if (g_hNvml) {
-                if (pnvmlShutdown) {
-                    pnvmlShutdown();
-                }
-                FreeLibrary(g_hNvml);
-                g_hNvml = NULL;
-            }
-            PostQuitMessage(0);
+            g_hwnd = NULL;
+            if (g_exiting) PostQuitMessage(0);
             return 0;
     }
     return DefWindowProc(hwnd, uMsg, wParam, lParam);
 }
 
-BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
+static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
     HWND p = FindWindowEx(hwnd, NULL, L"SHELLDLL_DefView", NULL);
     if (p != NULL) {
         HWND* ret = (HWND*)lParam;
@@ -1585,7 +823,7 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-HWND GetDesktopWindowHandle() {
+static HWND GetDesktopWindowHandle() {
     HWND progman = FindWindow(L"Progman", NULL);
     SendMessageTimeout(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
     HWND workerw = NULL;
@@ -1593,128 +831,85 @@ HWND GetDesktopWindowHandle() {
     return workerw ? workerw : progman;
 }
 
-int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine, int nCmdShow) {
-    wchar_t exePath[MAX_PATH];
-    if (GetModuleFileNameW(NULL, exePath, MAX_PATH)) {
-        wchar_t* lastSlash = wcsrchr(exePath, L'\\');
-        if (lastSlash) {
-            *lastSlash = L'\0';
-            SetCurrentDirectoryW(exePath);
+static bool CreateWidgetWindow(HINSTANCE hInstance) {
+    RECT r = StartingRect();
+    g_hwnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClassName, L"Resource Monitor", WS_POPUP,
+                            r.left, r.top, r.right - r.left, r.bottom - r.top, GetDesktopWindowHandle(), NULL, hInstance, NULL);
+    if (!g_hwnd) return false;
+
+    RegisterPowerSettingNotification(g_hwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    g_drawnKey.clear();
+    Paint(r);
+    ShowWindow(g_hwnd, SW_SHOWNA);
+    return true;
+}
+
+static bool CreateDrawingResources() {
+    ULONG_PTR token;
+    Gdiplus::GdiplusStartupInput input;
+    if (Gdiplus::GdiplusStartup(&token, &input, NULL) != Gdiplus::Ok) return false;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_pDWriteFactory)))) return false;
+    // ClearType level 0 is plain greyscale smoothing, which suits a see-through window.
+    if (FAILED(g_pDWriteFactory->CreateCustomRenderingParams(1.8f, 0.5f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC, &g_textParams))) return false;
+
+    const struct { float size; DWRITE_FONT_WEIGHT weight; } fonts[FontCount] = {
+        {12.0f, DWRITE_FONT_WEIGHT_NORMAL},    // Small
+        {12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // SmallBold
+        {13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // LabelBold
+        {14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // TempBold
+        {16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // CompactBold
+        {15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // Percent
+        {30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, // Big
+    };
+    for (int i = 0; i < FontCount; ++i) {
+        if (FAILED(g_pDWriteFactory->CreateTextFormat(L"Segoe UI", NULL, fonts[i].weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fonts[i].size * g_dpiScale, L"en-us", &g_fonts[i]))) return false;
+        g_fonts[i]->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_fonts[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        IDWriteInlineObject* ellipsis = NULL;
+        if (i == Small && SUCCEEDED(g_pDWriteFactory->CreateEllipsisTrimmingSign(g_fonts[i], &ellipsis))) {
+            DWRITE_TRIMMING trimming = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            g_fonts[i]->SetTrimming(&trimming, ellipsis);
+            ellipsis->Release();
         }
     }
+    return true;
+}
 
-    CoInitialize(NULL);
-    CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_pWICFactory));
-    
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    CreateMutex(NULL, FALSE, L"Local\\ResourceMonitorWidget");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0; // already running
+
     SetProcessDPIAware();
-    HDC screenDC = GetDC(NULL);
-    int dpi = GetDeviceCaps(screenDC, LOGPIXELSX);
-    ReleaseDC(NULL, screenDC);
-    g_dpiScale = dpi / 96.0f;
-    float dpiScale = g_dpiScale;
+    HDC screen = GetDC(NULL);
+    g_dpiScale = GetDeviceCaps(screen, LOGPIXELSX) / 96.0f;
+    ReleaseDC(NULL, screen);
 
-    HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_pD2DFactory);
-    if (FAILED(hr)) return -1;
+    if (!CreateDrawingResources()) return 1;
 
-    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_pDWriteFactory));
-    if (FAILED(hr)) return -1;
-
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI Semibold", NULL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"en-us", &g_pFormatHeader);
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI Semibold", NULL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"en-us", &g_pFormatHeaderHardware);
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &g_pFormatSub);
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI", NULL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-us", &g_pFormatLarge);
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"en-us", &g_pFormatCloseNormal);
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI Semibold", NULL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"en-us", &g_pFormatCloseBold);
-    
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI Semibold", NULL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"en-us", &g_pFormatHeaderRight);
-    g_pDWriteFactory->CreateTextFormat(L"Segoe UI", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &g_pFormatSubRight);
-
-    if (g_pFormatTitle) { g_pFormatTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); g_pFormatTitle->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
-    if (g_pFormatCloseNormal) { g_pFormatCloseNormal->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); g_pFormatCloseNormal->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
-    if (g_pFormatCloseBold) { g_pFormatCloseBold->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); g_pFormatCloseBold->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
-    if (g_pFormatHeaderRight) { g_pFormatHeaderRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); g_pFormatHeaderRight->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
-    if (g_pFormatSubRight) { g_pFormatSubRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); g_pFormatSubRight->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
-
-    if (g_pFormatHeader) { g_pFormatHeader->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); g_pFormatHeader->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
-    if (g_pFormatHeaderHardware) {
-        g_pFormatHeaderHardware->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        g_pFormatHeaderHardware->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        IDWriteInlineObject* trimmingSign = NULL;
-        if (SUCCEEDED(g_pDWriteFactory->CreateEllipsisTrimmingSign(g_pFormatHeaderHardware, &trimmingSign))) {
-            DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-            g_pFormatHeaderHardware->SetTrimming(&trimming, trimmingSign);
-            trimmingSign->Release();
-        }
-    }
-    if (g_pFormatSub) { 
-        g_pFormatSub->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); 
-        g_pFormatSub->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); 
-        g_pFormatSub->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    if (g_pFormatSubRight) {
-        g_pFormatSubRight->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    if (g_pFormatLarge) { g_pFormatLarge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); g_pFormatLarge->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
-
-    const wchar_t CLASS_NAME[] = L"LiquidGlassWidget";
-    WNDCLASS wc = { };
+    WNDCLASS wc = {};
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = hInstance;
-    wc.lpszClassName = CLASS_NAME;
+    wc.lpszClassName = kClassName;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)GetStockObject(NULL_BRUSH);
-    if (!RegisterClass(&wc)) return -1;
+    if (!RegisterClass(&wc) || !CreateWidgetWindow(hInstance)) return 1;
+    StartSensors(g_hwnd, WM_APP_SENSORS);
 
-    HWND desktopBg = GetDesktopWindowHandle();
+    // The desktop owns the widget's window, so an Explorer restart takes the window with it.
+    // This check puts it back once the desktop has returned.
+    SetTimer(NULL, 0, 5000, NULL);
 
-    // Adjusted window size for vertical layout, now scaled for high-DPI displays
-    g_hwnd = CreateWindowEx(
-        WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        CLASS_NAME, L"Widget",
-        WS_POPUP,
-        GetSystemMetrics(SM_CXSCREEN) - (int)(340 * dpiScale), 20, 
-        (int)(320 * dpiScale), (int)(430 * dpiScale),
-        desktopBg, NULL, hInstance, NULL
-    );
-    if (g_hwnd == NULL) return 0;
-
-    int cornerPreference = DWMWCP_ROUND;
-    DwmSetWindowAttribute(g_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPreference, sizeof(cornerPreference));
-    
-    int dark = 1;
-    DwmSetWindowAttribute(g_hwnd, 20, &dark, sizeof(dark));
-
-    int borderColor = 0xFFFFFFFE; // DWMWA_COLOR_NONE
-    DwmSetWindowAttribute(g_hwnd, 34, &borderColor, sizeof(borderColor)); // 34 = DWMWA_BORDER_COLOR
-
-    MARGINS margins = { -1, -1, -1, -1 };
-    DwmExtendFrameIntoClientArea(g_hwnd, &margins);
-
-    SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
-    ShowWindow(g_hwnd, SW_SHOWNA);
-
-    MSG msg = { };
-    while (GetMessage(&msg, NULL, 0, 0)) {
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0) > 0) {
+        if (msg.hwnd == NULL && msg.message == WM_TIMER) {
+            if (!IsWindow(g_hwnd) && FindWindow(L"Progman", NULL)) {
+                if (CreateWidgetWindow(hInstance)) SetSensorWindow(g_hwnd);
+            }
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
-
-    DiscardDeviceResources();
-    SafeRelease(&g_pWICFactory);
-    CoUninitialize();
-    SafeRelease(&g_pFormatHeader);
-    SafeRelease(&g_pFormatHeaderHardware);
-    SafeRelease(&g_pFormatSub);
-    SafeRelease(&g_pFormatLarge);
-    SafeRelease(&g_pFormatTitle);
-    SafeRelease(&g_pFormatCloseBold);
-    SafeRelease(&g_pFormatHeaderRight);
-    SafeRelease(&g_pFormatSubRight);
-    SafeRelease(&g_pDWriteFactory);
-    SafeRelease(&g_pD2DFactory);
+    StopSensors();
     return 0;
-}
-
-int main() {
-    return WinMain(GetModuleHandle(NULL), NULL, GetCommandLineA(), SW_SHOWNA);
 }
