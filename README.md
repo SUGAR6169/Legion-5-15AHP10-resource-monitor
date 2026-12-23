@@ -2,45 +2,37 @@
 
 A lightweight Win32 & Direct2D desktop resource monitor specifically built for the **Lenovo Legion 5 15AHP10** laptop.
 
-> **Note**: The thermal and fan telemetry in this application relies specifically on the Lenovo Legion 5 15AHP10 WMI hardware schema (`LENOVO_OTHER_METHOD` and `LENOVO_FAN_METHOD`). It will **not** work on other laptop models or manufacturers without modifying the sensor IDs and WMI method definitions in `src/main.cpp`.
+> **Note**: The thermal and fan telemetry in this application relies specifically on the Lenovo Legion 5 15AHP10 WMI hardware schema (`LENOVO_OTHER_METHOD` and `LENOVO_FAN_METHOD`). It will **not** work on other laptop models or manufacturers without modifying the sensor IDs and WMI method definitions in `src/sensors.cpp`.
 
 ## Features
 
-- **Direct2D Rendering**: Hardware-accelerated UI built with Direct2D and DirectWrite for smooth rendering and low system resource overhead.
-- **Compact & Expanded Layouts**: Toggle between a minimal header bar and a detailed performance view with animated transitions.
-- **Dynamic Temperature Severity**: CPU and GPU temperature text match their respective graph stroke colors (Blue for CPU, Purple for GPU) and turn **Red** when reaching 80°C or higher.
-- **Hardware Metrics**:
-  - **CPU**: Usage percentage, historical sparkline graph, core temperature, and fan RPM via Lenovo WMI.
-  - **GPU**: Multi-GPU support (Dedicated NVIDIA GPU via NVML / ADL, and Integrated AMD Radeon 780M GPU via Lenovo WMI), VRAM utilization, temperature, and fan speeds.
-  - **Memory**: RAM usage percentage, consumed vs. total capacity, and progress bar.
-  - **Network**: Real-time upload and download throughput.
-  - **Battery**: Charge percentage, power state, and smart charging status.
-- **Lenovo WMI Integration**: Directly queries `LENOVO_OTHER_METHOD` and `LENOVO_FAN_METHOD` for hardware fan speeds and thermal sensors.
+- **Three layouts, one button**: Switch between expanded, compact and slim. The widget remembers its layout and position.
+- **CPU**: Usage, history graph, temperature and fan RPM.
+- **GPU**: Usage, history graph, temperature and fan RPM for the NVIDIA GPU. While that GPU is asleep, the widget shows the integrated Radeon 780M instead, labelled "iGPU" in the compact and slim layouts. The integrated GPU is part of the CPU chip, so it shows the CPU's temperature.
+- **Memory, network and battery**: Memory use, download and upload speed, and charge.
+- **Heat warning**: A temperature of 80°C or higher turns orange with a warning icon.
+- **Light on resources**: Sensors are read in the background, the widget redraws only when something visible changes, and it slows down while a full-screen app is running and stops while the display is off.
 
 ## Controls
 
-- **Move**: Click and drag the handle bar at the top of the widget.
-- **Resize**: Click the toggle button in the top right corner.
-- **Exit**: Click the close button (`✕`) in the top right corner.
+- **Move**: Drag the widget from anywhere except its buttons.
+- **Change layout**: Click the layout button. It shows the shape of the next layout.
+- **Exit**: Move the mouse over the widget and click the `✕` next to the layout button.
+- **More detail**: Hover over the network speeds for the Wi-Fi name, or over the battery for its charging state.
 
-## Assets & Directory Structure
+## Directory Structure
 
-`widget.exe` requires the `assets/` directory (containing the PNG icons) to be present in its working directory. Ensure the following structure exists:
+`widget.exe` runs on its own. It needs no other files.
 
 ```text
 .
-├── assets/
-│   ├── cpu.png
-│   ├── gpu.png
-│   ├── ram.png
-│   ├── network.png
-│   ├── battery-*.png
-│   ├── cloud-*.png
-│   └── expand.png
 ├── src/
-│   ├── main.cpp
+│   ├── main.cpp         window, layouts and drawing
+│   ├── sensors.cpp      all hardware readings, including Lenovo fan RPM
+│   ├── sensors.h        the only link between the two
 │   ├── widget.manifest
 │   └── widget.rc
+├── assets/              icons from the previous design, no longer used
 ├── compile.bat
 ├── Install_AutoStart.bat
 └── widget.exe
@@ -51,7 +43,7 @@ A lightweight Win32 & Direct2D desktop resource monitor specifically built for t
 ### Prerequisites
 
 - Windows 10 or 11
-- Administrator privileges (required to query Lenovo ACPI/WMI sensors and NVML/ADL APIs)
+- Administrator privileges (required to query Lenovo ACPI/WMI sensors)
 - MinGW-w64 GCC (MSYS2 `ucrt64` recommended)
 
 ### Compilation
@@ -62,15 +54,15 @@ Run the included build script:
 compile.bat
 ```
 
-The script compiles `src/main.cpp` using GCC along with the Windows manifest and resource file, linking against `d2d1`, `dwrite`, `windowscodecs`, `ole32`, `oleaut32`, `wbemuuid`, `pdh`, `dxgi`, and `wlanapi`.
+The script compiles the two source files with GCC. The running widget is only replaced if compiling succeeds.
 
 ## Startup Installation
 
 To launch the monitor automatically on Windows startup with Administrator privileges:
 
 1. Right-click `Install_AutoStart.bat` and choose **Run as Administrator**.
-2. This creates a Task Scheduler task set to launch `widget.exe` on user login with highest privileges (`-RunLevel Highest`) and the correct working directory.
+2. This creates a Task Scheduler task set to launch `widget.exe` on user login with highest privileges (`-RunLevel Highest`) that also runs on battery and has no time limit.
 
 ## License
 
-MIT License
+MIT License
