@@ -1,23 +1,23 @@
 # Lenovo Legion 5 15AHP10 Resource Monitor
 
-A lightweight Win32 & Direct2D desktop resource monitor specifically built for the **Lenovo Legion 5 15AHP10** laptop.
+A lightweight native Win32 desktop resource monitor specifically built for the **Lenovo Legion 5 15AHP10** laptop.
 
 > **Note**: The thermal and fan telemetry in this application relies specifically on the Lenovo Legion 5 15AHP10 WMI hardware schema (`LENOVO_OTHER_METHOD` and `LENOVO_FAN_METHOD`). It will **not** work on other laptop models or manufacturers without modifying the sensor IDs and WMI method definitions in `src/sensors.cpp`.
 
 ## Features
 
-- **Three layouts, one button**: Switch between expanded, compact and slim. The widget remembers its layout and position.
+- **Three layouts, one button**: Switch between expanded, compact and slim. The button stays at the same point on the screen while the widget changes shape around it. The widget remembers its layout and position.
 - **CPU**: Usage, history graph, temperature and fan RPM.
 - **GPU**: Usage, history graph, temperature and fan RPM for the NVIDIA GPU. While that GPU is asleep, the widget shows the integrated Radeon 780M instead, labelled "iGPU" in the compact and slim layouts. The integrated GPU is part of the CPU chip, so it shows the CPU's temperature.
 - **Memory, network and battery**: Memory use, download and upload speed, and charge.
 - **Heat warning**: A temperature of 80°C or higher turns orange with a warning icon.
-- **Light on resources**: Sensors are read in the background, the widget redraws only when something visible changes, and it slows down while a full-screen app is running and stops while the display is off.
+- **Light on resources**: Sensors are read in the background, the widget redraws only when something visible changes, and it slows down while a full-screen app is running and stops while the display is off. It draws with GDI+ and DirectWrite on the CPU, so no 3D graphics driver is loaded.
 
 ## Controls
 
 - **Move**: Drag the widget from anywhere except its buttons.
 - **Change layout**: Click the layout button. It shows the shape of the next layout.
-- **Exit**: Move the mouse over the widget and click the `✕` next to the layout button.
+- **Exit**: Click the `✕` next to the layout button.
 - **More detail**: Hover over the network speeds for the Wi-Fi name, or over the battery for its charging state.
 
 ## Directory Structure

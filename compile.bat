@@ -5,7 +5,7 @@ set "PATH=C:\msys64\ucrt64\bin;%PATH%"
 
 echo Compiling widget...
 windres -F pe-x86-64 src\widget.rc src\widget.o || goto :failed
-g++ -std=c++17 -O2 -s -static -mwindows src\main.cpp src\sensors.cpp src\widget.o -o widget_new.exe -ld2d1 -ldwrite -ldwmapi -lpdh -ldxgi -lole32 -luuid -lwbemuuid -loleaut32 -lwlanapi -lsetupapi -lcfgmgr32 -lgdi32 -luser32 -ladvapi32 -lshell32 || goto :failed
+g++ -std=c++17 -O2 -s -static -mwindows src\main.cpp src\sensors.cpp src\widget.o -o widget_new.exe -ldwrite -ldwmapi -lgdiplus -lpdh -ldxgi -lole32 -luuid -lwbemuuid -loleaut32 -lwlanapi -lsetupapi -lcfgmgr32 -lgdi32 -luser32 -ladvapi32 -lshell32 || goto :failed
 
 rem The running widget is only closed once the new one has compiled.
 taskkill /IM widget.exe /F >nul 2>&1
